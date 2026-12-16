@@ -85,7 +85,7 @@ fn run(cfg: config::Config, args: Vec<String>) -> windows::core::Result<()> {
     let hwnd = window::create()?;
     let app = app::App::new(hwnd, cfg)?;
     window::APP.with(|a| *a.borrow_mut() = Some(app));
-    window::with_app(|a| a.start());
+    window::with_app(|a| a.start(args.is_empty()));
     if !args.is_empty() {
         window::with_app(|a| a.on_ipc(args));
     }

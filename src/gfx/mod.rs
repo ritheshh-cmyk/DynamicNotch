@@ -8,6 +8,7 @@ pub mod icons;
 pub mod image;
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
 
 use windows::core::{Interface, Result, BOOL, PCWSTR};
@@ -57,6 +58,13 @@ impl Gfx {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = pick_fonts(&dwrite);
             Ok(Self { d3d, d2d_factory, d2d_device, dwrite, fonts })
+        }
+    }
+
+    pub fn set_budget(&self, lightweight: bool) {
+        // Bound the Direct2D effect texture cache. Zero restores device defaults.
+        unsafe {
+            self.d2d_device.SetMaximumTextureMemory(if lightweight { 4 * 1024 * 1024 } else { 0 });
         }
     }
 
@@ -248,10 +256,21 @@ struct CachedBitmap {
 // Resource cache (bound to the D2D device)
 // ---------------------------------------------------------------------------
 
+// Direct mapped, bounded and checked for hash collisions. Color is applied
+// at draw time and therefore does not affect a DirectWrite layout.
+#[derive(PartialEq, Eq, Hash)]
+struct LayoutKey(Font, u16, u32, Align, Align, u32, u32);
+struct CachedLayout {
+    key: LayoutKey,
+    text: Box<str>,
+    value: TextLayout,
+}
+
 pub struct Res {
     dc: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     formats: HashMap<FmtKey, Fmt>,
+    layouts: Vec<Option<CachedLayout>>,
     bitmaps: HashMap<u64, CachedBitmap>,
     tnum: Option<IDWriteTypography>,
     shadow: Option<ID2D1Bitmap1>,
@@ -288,6 +307,7 @@ impl Res {
                 dc,
                 brush,
                 formats: HashMap::new(),
+                layouts: (0..128).map(|_| None).collect(),
                 bitmaps: HashMap::new(),
                 tnum,
                 shadow: None,
@@ -297,10 +317,18 @@ impl Res {
         }
     }
 
-    /// Drop cached bitmaps that are not used right now (they are re-uploaded on demand).
-    pub fn trim_bitmaps(&mut self) {
+    /// Keep only resources from the settled view. Temporary animation geometry
+    /// otherwise stays allocated until another 600 frames have been drawn.
+    pub fn clear_layouts(&mut self) {
+        self.layouts.fill_with(|| None);
+    }
+
+    pub fn trim_idle(&mut self) {
+        self.clear_layouts();
+        self.shadow = None;
         let f = self.frame;
         self.bitmaps.retain(|_, b| f.saturating_sub(b.last_used) < 2);
+        self.realizations.get_mut().retain(|_, (_, last)| f.saturating_sub(*last) < 2);
     }
 
     /// Called once per frame; evicts bitmaps unused for a while.
@@ -368,6 +396,7 @@ fn v2(x: f32, y: f32) -> Vector2 {
 // Painter
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct TextLayout {
     pub layout: IDWriteTextLayout,
     pub width: f32,
@@ -635,6 +664,28 @@ impl<'a> Painter<'a> {
     // -- text ---------------------------------------------------------------
 
     pub fn layout(&mut self, s: &str, style: &TextStyle, max_w: f32, max_h: f32) -> Option<TextLayout> {
+        let slot = if !style.wrap && s.len() <= 72 {
+            let key = LayoutKey(
+                style.font,
+                style.weight,
+                style.size.to_bits(),
+                style.align,
+                style.valign,
+                max_w.to_bits(),
+                max_h.to_bits(),
+            );
+            let mut hash = DefaultHasher::new();
+            (&key, s).hash(&mut hash);
+            let i = hash.finish() as usize % self.res.layouts.len();
+            if let Some(hit) = &self.res.layouts[i] {
+                if hit.key == key && hit.text.as_ref() == s {
+                    return Some(hit.value.clone());
+                }
+            }
+            Some((i, key))
+        } else {
+            None
+        };
         let gfx = self.gfx;
         let fmt = self.res.format(gfx, style.font, style.size, style.weight)?;
         let text = utf16(s);
@@ -673,7 +724,11 @@ impl<'a> Painter<'a> {
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             let _ = layout.GetMetrics(&mut m);
-            Some(TextLayout { layout, width: m.widthIncludingTrailingWhitespace, height: m.height })
+            let value = TextLayout { layout, width: m.widthIncludingTrailingWhitespace, height: m.height };
+            if let Some((i, key)) = slot {
+                self.res.layouts[i] = Some(CachedLayout { key, text: s.into(), value: value.clone() });
+            }
+            Some(value)
         }
     }
 

@@ -56,6 +56,10 @@ impl Pacer {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.shared.active.load(Ordering::Acquire)
+    }
+
     pub fn stop(&self) {
         self.shared.active.store(false, Ordering::Release);
     }
@@ -121,6 +125,9 @@ fn run(s: Arc<Shared>, hwnd: SendHwnd) {
         last = Instant::now();
         // A frame message that was never consumed (dropped while the UI
         // thread was busy re-entrantly) must not stall frames forever.
+        if !s.active.load(Ordering::Acquire) {
+            continue;
+        }
         let stale = posted.elapsed() > Duration::from_millis(250);
         if !s.pending.swap(true, Ordering::AcqRel) || stale {
             posted = last;

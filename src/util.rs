@@ -175,6 +175,16 @@ pub mod palette {
     pub const TEAL: Color = Color::hex(0x64D2FF);
     pub const PURPLE: Color = Color::hex(0xBF5AF2);
     pub const PINK: Color = Color::hex(0xFF375F);
+
+    pub fn theme_bg(theme: &str, alpha: f32) -> Color {
+        match theme.trim().to_ascii_lowercase().as_str() {
+            "midnight" => Color::rgba(0.04, 0.06, 0.12, alpha),
+            "frosted" => Color::rgba(0.09, 0.10, 0.12, alpha),
+            "rose" => Color::rgba(0.11, 0.04, 0.07, alpha),
+            "emerald" => Color::rgba(0.03, 0.10, 0.07, alpha),
+            _ => Color::black(alpha),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

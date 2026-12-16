@@ -29,12 +29,12 @@ struct Usage {
 
 pub struct Privacy {
     usage: Usage,
-    started: bool,
+    quit: Option<std::sync::Arc<super::WatchStop>>,
 }
 
 impl Privacy {
     pub fn new() -> Self {
-        Self { usage: Usage::default(), started: false }
+        Self { usage: Usage::default(), quit: None }
     }
 }
 
@@ -50,12 +50,17 @@ impl Module for Privacy {
     }
 
     fn start(&mut self, cx: &mut Cx) {
-        if self.started {
-            return;
-        }
-        self.started = true;
+        let Some(quit) = super::WatchStop::new() else { return };
+        self.quit = Some(quit.clone());
         let bus = cx.bus.clone();
-        let _ = std::thread::Builder::new().name("privacy".into()).spawn(move || worker(bus));
+        let _ = std::thread::Builder::new().name("privacy".into()).spawn(move || worker(bus, quit));
+    }
+
+    fn stop(&mut self) {
+        if let Some(quit) = self.quit.take() {
+            quit.signal();
+        }
+        self.usage = Usage::default();
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -113,12 +118,17 @@ fn open(path: &str) -> Option<HKEY> {
     (r == WIN32_ERROR(0)).then_some(h)
 }
 
-fn worker(bus: Bus) {
+fn worker(bus: Bus, quit: std::sync::Arc<super::WatchStop>) {
     let keys: Vec<(HKEY, HANDLE)> = ["microphone", "webcam"]
         .iter()
         .filter_map(|k| {
             let h = open(&format!("{BASE}{k}"))?;
-            let ev = unsafe { CreateEventW(None, false, false, None).ok()? };
+            let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else {
+                unsafe {
+                    let _ = RegCloseKey(h);
+                }
+                return None;
+            };
             Some((h, ev))
         })
         .collect();
@@ -128,8 +138,13 @@ fn worker(bus: Bus) {
     }
     let mut last = Usage::default();
     let mut first = true;
+    let handles: Vec<HANDLE> = std::iter::once(quit.handle()).chain(keys.iter().map(|k| k.1)).collect();
+    let mut changed = None;
     loop {
-        for (h, ev) in &keys {
+        for (i, (h, ev)) in keys.iter().enumerate() {
+            if changed.is_some_and(|j| i != j) {
+                continue;
+            }
             unsafe {
                 let _ = RegNotifyChangeKeyValue(
                     *h,
@@ -146,10 +161,19 @@ fn worker(bus: Bus) {
             last = usage.clone();
             bus.to_module(ID, usage);
         }
-        let handles: Vec<HANDLE> = keys.iter().map(|k| k.1).collect();
-        unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        let event = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0 as usize;
+        if event == 0 || event >= handles.len() {
+            break;
+        }
+        changed = Some(event - 1);
         // writes come in bursts (start + stop timestamps); let them settle
         std::thread::sleep(Duration::from_millis(120));
+    }
+    for (key, event) in keys {
+        unsafe {
+            let _ = RegCloseKey(key);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
     }
 }
 

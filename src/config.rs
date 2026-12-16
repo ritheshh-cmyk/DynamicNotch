@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::util::app_dir;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
-#[derive(Default)]
 pub struct Config {
     pub general: General,
     pub appearance: Appearance,
@@ -29,6 +28,12 @@ pub struct Config {
     pub voice: VoiceCfg,
     pub osd: OsdCfg,
     pub bluetooth: BluetoothCfg,
+    pub controls: ControlsCfg,
+    pub notes: NotesCfg,
+    pub weather: WeatherCfg,
+    pub notifications: NotificationsCfg,
+    pub network: NetworkCfg,
+    pub settings: SettingsCfg,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,6 +41,11 @@ pub struct Config {
 pub struct General {
     /// "primary", "active" (follows the focused window) or a 1-based monitor number.
     pub monitor: String,
+    /// Horizontal offset in DIPs by one-based Windows monitor number.
+    pub monitor_offsets: std::collections::BTreeMap<String, f32>,
+    pub lightweight: bool,
+    pub smart_expand: bool,
+    pub home_order: Vec<String>,
     pub expand_on_hover: bool,
     pub hover_delay_ms: u32,
     pub collapse_delay_ms: u32,
@@ -45,10 +55,35 @@ pub struct General {
     pub start_with_windows: bool,
 }
 
+pub const HOME_WIDGETS: [(&str, &str); 10] = [
+    ("timer", "Timer"),
+    ("downloads", "Downloads"),
+    ("notes", "Notes"),
+    ("controls", "Controls"),
+    ("stats", "System stats"),
+    ("clipboard", "Clipboard"),
+    ("shelf", "File shelf"),
+    ("agents", "Agents"),
+    ("apps", "Apps"),
+    ("ports", "Dev servers"),
+];
+
+impl General {
+    pub fn widget_order(&self) -> Vec<&'static str> {
+        let mut ids: Vec<_> = HOME_WIDGETS.iter().map(|&(id, _)| id).collect();
+        ids.sort_by_key(|id| self.home_order.iter().position(|key| key == id).unwrap_or(usize::MAX));
+        ids
+    }
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
             monitor: "primary".into(),
+            monitor_offsets: Default::default(),
+            lightweight: false,
+            smart_expand: true,
+            home_order: HOME_WIDGETS.iter().map(|&(id, _)| id.to_string()).collect(),
             expand_on_hover: true,
             hover_delay_ms: 140,
             collapse_delay_ms: 60,
@@ -76,10 +111,25 @@ pub struct Appearance {
     pub bounce: f32,
     /// Animation speed multiplier (2.0 = twice as fast).
     pub animation_speed: f32,
+    pub reduced_motion: bool,
     /// "auto" (from album art) or "#RRGGBB".
     pub accent: String,
     /// Extra UI scale on top of the monitor DPI.
     pub scale: f32,
+    /// Detached floating "Dynamic Island" pill offset from the top bezel.
+    #[serde(alias = "island")]
+    pub floating: bool,
+    /// Vertical offset in DIPs when `floating = true` (clamped 0..48).
+    #[serde(alias = "offset_y", alias = "floating_offset")]
+    pub top_offset: f32,
+    /// Draw a subtle accent glow border around the notch/island.
+    #[serde(alias = "accent_glow")]
+    pub glow: bool,
+    /// Opacity of the accent glow (0..1).
+    pub glow_opacity: f32,
+    /// Theme preset: "obsidian", "midnight", "frosted", "rose", "emerald".
+    #[serde(alias = "preset")]
+    pub theme: String,
 }
 
 impl Default for Appearance {
@@ -94,8 +144,14 @@ impl Default for Appearance {
             shadow: false,
             bounce: 0.3,
             animation_speed: 1.0,
+            reduced_motion: false,
             accent: "auto".into(),
             scale: 1.0,
+            floating: false,
+            top_offset: 10.0,
+            glow: false,
+            glow_opacity: 0.45,
+            theme: "obsidian".into(),
         }
     }
 }
@@ -104,23 +160,28 @@ impl Default for Appearance {
 #[serde(default)]
 pub struct Hotkeys {
     pub toggle: String,
+    pub pin: String,
     pub ai: String,
     pub timer: String,
     pub clipboard: String,
     pub play_pause: String,
     /// Voice dictation: tap to start/stop, or hold to talk and release to finish.
     pub dictate: String,
+    /// Quick Notes & To-Do tab hotkey (optional, e.g. "Ctrl+Alt+J").
+    pub notes: String,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             toggle: "Ctrl+Alt+N".into(),
+            pin: String::new(),
             ai: "Ctrl+Alt+Space".into(),
             timer: "Ctrl+Alt+T".into(),
             clipboard: "Ctrl+Alt+V".into(),
             play_pause: String::new(),
             dictate: "Ctrl+Alt+D".into(),
+            notes: String::new(),
         }
     }
 }
@@ -135,6 +196,8 @@ pub struct Modules {
     pub clipboard: bool,
     pub battery: bool,
     pub ai: bool,
+    pub agents: bool,
+    pub apps: bool,
     pub voice: bool,
     pub shelf: bool,
     pub ports: bool,
@@ -142,6 +205,13 @@ pub struct Modules {
     pub osd: bool,
     pub bluetooth: bool,
     pub stats: bool,
+    pub controls: bool,
+    pub notes: bool,
+    pub weather: bool,
+    pub notifications: bool,
+    pub network: bool,
+    pub tools: bool,
+    pub settings: bool,
 }
 
 impl Default for Modules {
@@ -154,6 +224,8 @@ impl Default for Modules {
             clipboard: true,
             battery: true,
             ai: true,
+            agents: true,
+            apps: true,
             voice: true,
             shelf: true,
             ports: true,
@@ -161,6 +233,13 @@ impl Default for Modules {
             osd: true,
             bluetooth: true,
             stats: true,
+            controls: true,
+            notes: true,
+            weather: true,
+            notifications: true,
+            network: true,
+            tools: true,
+            settings: true,
         }
     }
 }
@@ -175,6 +254,8 @@ impl Modules {
             "clipboard" => self.clipboard,
             "battery" => self.battery,
             "ai" => self.ai,
+            "agents" => self.agents,
+            "apps" => self.apps,
             "voice" => self.voice,
             "shelf" => self.shelf,
             "ports" => self.ports,
@@ -182,6 +263,13 @@ impl Modules {
             "osd" => self.osd,
             "bluetooth" => self.bluetooth,
             "stats" => self.stats,
+            "controls" => self.controls,
+            "notes" => self.notes,
+            "weather" => self.weather,
+            "notifications" => self.notifications,
+            "network" => self.network,
+            "tools" => self.tools,
+            "settings" => self.settings,
             _ => true,
         }
     }
@@ -210,11 +298,30 @@ pub struct TimerCfg {
     pub sound: bool,
     /// Gain applied to the "done" chime (1.0 = as recorded).
     pub sound_volume: f32,
+    #[serde(alias = "work_min", alias = "focus_min")]
+    pub pomodoro_work_min: f32,
+    #[serde(alias = "break_min", alias = "short_break_min")]
+    pub pomodoro_break_min: f32,
+    #[serde(alias = "long_break_min")]
+    pub pomodoro_long_break_min: f32,
+    #[serde(alias = "cycles")]
+    pub pomodoro_cycles: u32,
+    #[serde(alias = "focus_mode", alias = "suppress_peeks")]
+    pub focus_suppress_peeks: bool,
 }
 
 impl Default for TimerCfg {
     fn default() -> Self {
-        Self { presets_min: vec![1, 3, 5, 10, 15, 25, 45], sound: true, sound_volume: 1.6 }
+        Self {
+            presets_min: vec![1, 3, 5, 10, 15, 25, 45],
+            sound: true,
+            sound_volume: 1.6,
+            pomodoro_work_min: 25.0,
+            pomodoro_break_min: 5.0,
+            pomodoro_long_break_min: 15.0,
+            pomodoro_cycles: 4,
+            focus_suppress_peeks: false,
+        }
     }
 }
 
@@ -261,10 +368,16 @@ impl Default for BatteryCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiCfg {
-    /// Any OpenRouter model id. The API key is never stored here: it is read
-    /// from OPENROUTER_API_KEY (environment or a git-ignored `.env` file).
+    /// Provider: "openrouter", "gemini", or "local" (keyless OpenAI-compatible such as Ollama).
+    #[serde(alias = "backend", alias = "api_provider")]
+    pub provider: String,
+    /// Optional env variable name override for API key (never the key itself).
+    #[serde(alias = "key_env")]
+    pub api_key_env: String,
+    /// Model id. The API key is never stored here: it is read from environment
+    /// or a git-ignored `.env` file.
     pub model: String,
-    /// OpenAI-compatible chat completions endpoint.
+    /// Chat completions or Gemini streamGenerateContent endpoint.
     pub endpoint: String,
     pub max_tokens: u32,
     pub system_prompt: String,
@@ -273,6 +386,8 @@ pub struct AiCfg {
 impl Default for AiCfg {
     fn default() -> Self {
         Self {
+            provider: "openrouter".into(),
+            api_key_env: String::new(),
             model: "google/gemini-3.1-flash-lite".into(),
             endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
             max_tokens: 4096,
@@ -402,6 +517,93 @@ impl Default for BluetoothCfg {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ControlsCfg {
+    pub keep_awake_default: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotesCfg {
+    pub max_items: usize,
+}
+
+impl Default for NotesCfg {
+    fn default() -> Self {
+        Self { max_items: 100 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherCfg {
+    #[serde(alias = "url", alias = "api_url")]
+    pub endpoint: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(alias = "temperature_unit", alias = "unit")]
+    pub units: String,
+    #[serde(alias = "refresh_minutes", alias = "interval_mins")]
+    pub refresh_mins: u32,
+}
+
+impl Default for WeatherCfg {
+    fn default() -> Self {
+        Self {
+            endpoint: "https://api.open-meteo.com/v1/forecast".into(),
+            latitude: 52.52,
+            longitude: 13.41,
+            units: "celsius".into(),
+            refresh_mins: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsCfg {
+    #[serde(alias = "peek")]
+    pub peek_on_receive: bool,
+    #[serde(alias = "blocked_apps", alias = "muted_apps")]
+    pub ignored_apps: Vec<String>,
+    #[serde(alias = "history")]
+    pub max_history: usize,
+}
+
+impl Default for NotificationsCfg {
+    fn default() -> Self {
+        Self { peek_on_receive: true, ignored_apps: Vec::new(), max_history: 25 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkCfg {
+    #[serde(alias = "peek_disconnect")]
+    pub peek_on_disconnect: bool,
+    #[serde(alias = "heavy_threshold", alias = "threshold_kbps")]
+    pub heavy_threshold_kbps: u64,
+}
+
+impl Default for NetworkCfg {
+    fn default() -> Self {
+        Self { peek_on_disconnect: true, heavy_threshold_kbps: 5000 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsCfg {
+    pub show_advanced: bool,
+}
+
+impl Default for SettingsCfg {
+    fn default() -> Self {
+        Self { show_advanced: true }
+    }
+}
+
 pub fn config_path() -> PathBuf {
     app_dir().join("config.toml")
 }
@@ -467,7 +669,8 @@ pub fn set_value(section: &str, key: &str, value: &str) {
 }
 
 impl Config {
-    fn sanitized(mut self) -> Self {
+    pub fn sanitized(mut self) -> Self {
+        self.general.home_order = self.general.widget_order().into_iter().map(String::from).collect();
         let a = &mut self.appearance;
         a.notch_width = a.notch_width.clamp(80.0, 600.0);
         a.notch_height = a.notch_height.clamp(18.0, 64.0);
@@ -477,10 +680,22 @@ impl Config {
         a.bounce = a.bounce.clamp(0.0, 1.0);
         a.animation_speed = a.animation_speed.clamp(0.25, 4.0);
         a.scale = a.scale.clamp(0.5, 2.5);
+        a.top_offset = a.top_offset.clamp(0.0, 48.0);
+        a.glow_opacity = a.glow_opacity.clamp(0.0, 1.0);
         self.clipboard.history = self.clipboard.history.clamp(1, 30);
         self.voice.max_seconds = self.voice.max_seconds.clamp(5, 780);
         self.osd.volume_step = self.osd.volume_step.clamp(1, 25);
         self.bluetooth.low_battery = self.bluetooth.low_battery.min(100);
+        self.timer.pomodoro_work_min = self.timer.pomodoro_work_min.clamp(0.01, 240.0);
+        self.timer.pomodoro_break_min = self.timer.pomodoro_break_min.clamp(0.01, 120.0);
+        self.timer.pomodoro_long_break_min = self.timer.pomodoro_long_break_min.clamp(0.01, 180.0);
+        self.timer.pomodoro_cycles = self.timer.pomodoro_cycles.clamp(1, 16);
+        self.weather.latitude = self.weather.latitude.clamp(-90.0, 90.0);
+        self.weather.longitude = self.weather.longitude.clamp(-180.0, 180.0);
+        self.weather.refresh_mins = self.weather.refresh_mins.clamp(1, 360);
+        self.notifications.max_history = self.notifications.max_history.clamp(1, 100);
+        self.network.heavy_threshold_kbps = self.network.heavy_threshold_kbps.clamp(10, 10_000_000);
+        self.notes.max_items = self.notes.max_items.clamp(1, 500);
         self
     }
 }
@@ -489,6 +704,9 @@ pub const DEFAULT_TEMPLATE: &str = r##"# Dynamic Notch configuration
 # Saved changes are applied immediately (hot reload).
 
 [general]
+lightweight = false
+smart_expand = true
+# home_order = ["timer", "downloads", "notes", "controls", "stats"]
 # "primary", "active" (follow the focused window) or a monitor number (1, 2, ...)
 monitor = "primary"
 expand_on_hover = true
@@ -509,12 +727,21 @@ blur = true
 shadow = false
 # 0 = no overshoot ... 1 = very bouncy
 bounce = 0.3
+reduced_motion = false
 animation_speed = 1.0
 # "auto" picks the accent from album art, or use "#RRGGBB"
 accent = "auto"
 scale = 1.0
+# Floating Dynamic Island style (detached from top bezel)
+floating = false
+top_offset = 10.0
+glow = false
+glow_opacity = 0.45
+# Theme preset: "obsidian", "midnight", "frosted", "rose", "emerald"
+theme = "obsidian"
 
 [hotkeys]
+pin = ""
 # Modifiers: Ctrl, Alt, Shift, Win. Keys: A-Z, 0-9, F1-F24, Space, Enter, Tab, Esc,
 # Up/Down/Left/Right, Home, End, PageUp, PageDown, Insert, Delete, `, -, =, [, ], ;, ', ",", ., /
 # Leave empty to disable.
@@ -525,6 +752,7 @@ clipboard = "Ctrl+Alt+V"
 play_pause = ""
 # Voice dictation: tap to start/stop, or hold to talk and release to finish.
 dictate = "Ctrl+Alt+D"
+notes = ""
 
 [modules]
 media = true
@@ -534,6 +762,8 @@ privacy = true
 clipboard = true
 battery = true
 ai = true
+agents = true
+apps = true
 voice = true
 shelf = true
 ports = true
@@ -541,6 +771,13 @@ locks = true
 osd = true
 bluetooth = true
 stats = true
+controls = true
+notes = true
+weather = true
+notifications = true
+network = true
+tools = true
+settings = true
 
 [media]
 visualizer = true
@@ -552,6 +789,11 @@ presets_min = [1, 3, 5, 10, 15, 25, 45]
 sound = true
 # loudness of the "done" chime; 1.0 = system default, capped before it would clip
 sound_volume = 1.6
+pomodoro_work_min = 25
+pomodoro_break_min = 5
+pomodoro_long_break_min = 15
+pomodoro_cycles = 4
+focus_suppress_peeks = false
 
 [clipboard]
 history = 8
@@ -567,11 +809,12 @@ low_threshold = 20
 peek_on_plug = true
 
 [ai]
-# The OpenRouter API key is NOT stored here. Put it in a .env file:
-#   OPENROUTER_API_KEY=sk-or-...
+# Provider: "openrouter", "gemini", or "local" (keyless OpenAI-compatible such as Ollama)
+provider = "openrouter"
+api_key_env = ""
+# The API key is NOT stored here. Put it in a .env file:
+#   OPENROUTER_API_KEY=sk-or-...  or  GEMINI_API_KEY=...
 # (searched next to the exe, in the project folder and in %APPDATA%\DynamicNotch)
-# Any OpenRouter model id. Cheap & fast default; alternatives:
-# "deepseek/deepseek-v4.1-flash" (cheapest), "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-5.5"
 model = "google/gemini-3.1-flash-lite"
 endpoint = "https://openrouter.ai/api/v1/chat/completions"
 max_tokens = 4096
@@ -629,6 +872,31 @@ peek_on_connect = true
 peek_on_disconnect = true
 # Warn once when a connected device's battery drops to this percentage (0 = off)
 low_battery = 15
+
+[controls]
+keep_awake_default = false
+
+[notes]
+max_items = 100
+
+[weather]
+endpoint = "https://api.open-meteo.com/v1/forecast"
+latitude = 52.52
+longitude = 13.41
+units = "celsius"
+refresh_mins = 30
+
+[notifications]
+peek_on_receive = true
+ignored_apps = []
+max_history = 25
+
+[network]
+peek_on_disconnect = true
+heavy_threshold_kbps = 5000
+
+[settings]
+show_advanced = true
 "##;
 
 #[cfg(test)]
@@ -641,9 +909,15 @@ mod tests {
         let d = Config::default();
         assert_eq!(c.general.monitor, d.general.monitor);
         assert_eq!(c.appearance.notch_width, d.appearance.notch_width);
+        assert_eq!(c.appearance.floating, d.appearance.floating);
+        assert_eq!(c.appearance.top_offset, d.appearance.top_offset);
+        assert_eq!(c.appearance.theme, d.appearance.theme);
         assert_eq!(c.hotkeys.ai, d.hotkeys.ai);
+        assert_eq!(c.hotkeys.notes, d.hotkeys.notes);
         assert_eq!(c.ai.model, d.ai.model);
+        assert_eq!(c.ai.provider, d.ai.provider);
         assert_eq!(c.timer.presets_min, d.timer.presets_min);
+        assert_eq!(c.timer.pomodoro_work_min, d.timer.pomodoro_work_min);
         assert_eq!(c.hotkeys.dictate, d.hotkeys.dictate);
         assert_eq!(c.voice.model, d.voice.model);
         assert_eq!(c.voice.cleanup, d.voice.cleanup);
@@ -651,15 +925,46 @@ mod tests {
         assert_eq!(c.ports.peek_on_start, d.ports.peek_on_start);
         assert!(c.modules.voice && c.modules.shelf && c.modules.ports && c.modules.locks);
         assert!(c.modules.osd && c.modules.bluetooth && c.modules.stats);
+        assert!(
+            c.modules.controls
+                && c.modules.notes
+                && c.modules.weather
+                && c.modules.notifications
+                && c.modules.network
+                && c.modules.settings
+        );
         assert_eq!(c.osd.volume_step, d.osd.volume_step);
         assert_eq!(c.osd.replace_system_flyout, d.osd.replace_system_flyout);
         assert_eq!(c.bluetooth.low_battery, d.bluetooth.low_battery);
+        assert_eq!(c.weather.refresh_mins, d.weather.refresh_mins);
+        assert_eq!(c.notifications.max_history, d.notifications.max_history);
+        assert_eq!(c.network.heavy_threshold_kbps, d.network.heavy_threshold_kbps);
+    }
+
+    #[test]
+    fn dashboard_order_is_complete_and_unique() {
+        let c: Config = toml::from_str(
+            r#"[general]
+home_order = ["stats", "unknown", "notes", "stats"]
+[general.monitor_offsets]
+2 = -120"#,
+        )
+        .unwrap();
+        let c = c.sanitized();
+        assert_eq!(&c.general.home_order[..3], ["stats", "notes", "timer"]);
+        assert_eq!(c.general.home_order.len(), HOME_WIDGETS.len());
+        assert_eq!(c.general.monitor_offsets["2"], -120.0);
+        assert!(!c.general.lightweight);
+        assert!(c.general.smart_expand);
     }
 
     #[test]
     fn partial_config() {
-        let c: Config = toml::from_str("[appearance]\nblur = false\n").unwrap();
+        let c: Config = toml::from_str("[appearance]\nblur = false\nfloating = true\ntop_offset = 999\n").unwrap();
+        let c = c.sanitized();
         assert!(!c.appearance.blur);
+        assert!(c.appearance.floating);
+        assert_eq!(c.appearance.top_offset, 48.0);
         assert_eq!(c.general.monitor, "primary");
     }
 }

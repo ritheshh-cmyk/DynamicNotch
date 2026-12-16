@@ -88,16 +88,11 @@ impl Shelf {
         if paths.is_empty() {
             return;
         }
-        let _ = std::thread::Builder::new().name("shelf-thumbs".into()).spawn(move || {
-            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
+        super::thumbnail_job(move || {
             for p in paths {
                 let t = dragdrop::thumbnail(&p, 96);
                 bus.to_module(ID, Thumb(p, t));
             }
-            unsafe { CoUninitialize() };
         });
     }
 

@@ -152,13 +152,7 @@ impl Module for Clipboard {
                 let id = self.push(kind);
                 if let Some(bytes) = dib {
                     let bus = cx.bus.clone();
-                    let _ = std::thread::Builder::new().name("clip-thumb".into()).spawn(move || {
-                        unsafe {
-                            let _ = windows::Win32::System::Com::CoInitializeEx(
-                                None,
-                                windows::Win32::System::Com::COINIT_MULTITHREADED,
-                            );
-                        }
+                    super::thumbnail_job(move || {
                         let img = image::decode(&bytes, 160);
                         bus.to_module(ID, Thumb(id, img));
                     });

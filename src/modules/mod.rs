@@ -11,20 +11,29 @@
 //!
 //! Adding a module = implement `Module`, add it to `all()` below.
 
+pub mod agents;
 pub mod ai;
+pub mod apps;
 pub mod battery;
 pub mod bluetooth;
 pub mod clipboard;
+pub mod controls;
 pub mod downloads;
 pub mod locks;
 pub mod media;
+pub mod network;
+pub mod notes;
+pub mod notifications;
 pub mod osd;
 pub mod ports;
 pub mod privacy;
+pub mod settings;
 pub mod shelf;
 pub mod stats;
 pub mod timer;
+pub mod tools;
 pub mod voice;
+pub mod weather;
 
 use std::any::Any;
 use std::time::{Duration, Instant};
@@ -124,6 +133,8 @@ pub struct Peek {
     /// Show right away, pushing a visible peek back into the queue
     /// (feedback for a key press is useless when it arrives late).
     pub instant: bool,
+    /// Urgent peeks (timers, alarms, critical warnings) bypass Focus Mode suppression.
+    pub urgent: bool,
 }
 
 impl Peek {
@@ -140,10 +151,15 @@ impl Peek {
             key: None,
             focus: None,
             instant: false,
+            urgent: false,
         }
     }
     pub fn instant(mut self) -> Self {
         self.instant = true;
+        self
+    }
+    pub fn urgent(mut self) -> Self {
+        self.urgent = true;
         self
     }
     pub fn focus(mut self, hwnd: isize) -> Self {
@@ -183,10 +199,12 @@ pub enum CardSize {
 /// Requests a module (or the UI) makes to the app shell.
 #[derive(Default)]
 pub struct Effects {
+    pub stats_visible: bool,
     pub peeks: Vec<Peek>,
     pub open_page: Option<ModuleId>,
     pub expand: bool,
     pub collapse: bool,
+    pub toggle_pin: bool,
     pub redraw: bool,
     /// Need another frame right away (caret blink, spinners...).
     pub animate: bool,
@@ -195,6 +213,10 @@ pub struct Effects {
     pub save_config: Vec<(String, String, String)>,
     /// Start an OLE drag of these files out of the notch.
     pub drag_files: Option<Vec<String>>,
+    /// Update Focus Mode peek-suppression state.
+    pub focus_mode: Option<bool>,
+    /// Cross-module commands queued for the shell to dispatch (`(verb, args)`).
+    pub commands: Vec<(String, Vec<String>)>,
 }
 
 impl Effects {
@@ -220,6 +242,8 @@ pub enum SystemEvent {
     ConfigReloaded,
     /// The expanded notch opened/closed.
     Expanded(bool),
+    /// Visible page changed, or the panel closed.
+    Page(Option<ModuleId>),
     /// A watched key went down/up anywhere in the system (raw input). Only
     /// lock keys and the dictation hotkey's key are forwarded; repeats are dropped.
     RawKey {
@@ -291,6 +315,8 @@ pub trait Module {
     }
     fn indicators(&self, out: &mut Vec<Indicator>) {}
 
+    fn set_card_visible(&mut self, _visible: bool, _bus: &Bus, _lightweight: bool) {}
+
     fn card(&self) -> Option<CardSize> {
         None
     }
@@ -319,16 +345,93 @@ pub fn all() -> Vec<Box<dyn Module>> {
         Box::new(timer::Timer::new()),
         // right after the timer so its home tile isn't crowded out
         Box::new(stats::Stats::new()),
+        Box::new(controls::Controls::new()),
+        Box::new(notes::Notes::new()),
         Box::new(voice::Voice::new()),
         Box::new(clipboard::Clipboard::new()),
         Box::new(downloads::Downloads::new()),
         Box::new(shelf::Shelf::new()),
         Box::new(ports::Ports::new()),
         Box::new(ai::Ai::new()),
+        Box::new(agents::Agents::new()),
+        Box::new(notifications::Notifications::new()),
+        Box::new(network::Network::new()),
+        Box::new(weather::Weather::new()),
+        Box::new(tools::Tools::new()),
+        Box::new(apps::Apps::new()),
+        Box::new(settings::Settings::new()),
         Box::new(privacy::Privacy::new()),
         Box::new(battery::Battery::new()),
         Box::new(locks::Locks::new()),
         Box::new(osd::Osd::new()),
         Box::new(bluetooth::Bluetooth::new()),
     ]
+}
+
+/// A manual-reset event shared by the UI and a blocking watcher. The event
+/// outlives any pending wait, even if the module is immediately enabled again.
+struct WatchStop(isize);
+
+impl WatchStop {
+    fn new() -> Option<std::sync::Arc<Self>> {
+        let ev = unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None).ok()? };
+        Some(std::sync::Arc::new(Self(ev.0 as isize)))
+    }
+
+    fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.0 as _)
+    }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(self.handle());
+        }
+    }
+}
+
+impl Drop for WatchStop {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle());
+        }
+    }
+}
+
+/// Serialize thumbnail decoding on one short-lived COM apartment. The last
+/// job retires the worker under the queue lock, so a new job cannot be lost.
+fn thumbnail_job(job: impl FnOnce() + Send + 'static) {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: Mutex<Option<VecDeque<Job>>> = Mutex::new(None);
+    let Ok(mut slot) = QUEUE.lock() else { return };
+    if let Some(queue) = slot.as_mut() {
+        if queue.len() >= 4 {
+            queue.pop_front();
+        }
+        queue.push_back(Box::new(job));
+        return;
+    }
+    *slot = Some(VecDeque::new());
+    let result = std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let mut current: Job = Box::new(job);
+        loop {
+            current();
+            let Ok(mut slot) = QUEUE.lock() else { break };
+            if let Some(next) = slot.as_mut().and_then(VecDeque::pop_front) {
+                current = next;
+            } else {
+                *slot = None;
+                break;
+            }
+        }
+        if initialized {
+            unsafe { CoUninitialize() };
+        }
+    });
+    if result.is_err() {
+        *slot = None;
+    }
 }

@@ -56,7 +56,7 @@ The notch has four sizes and moves between them with spring physics.
 1. **Rests.** A 188 × 32 px notch at the top of your monitor. Hover it and it leans toward your cursor. It hides for fullscreen games, videos and presentations.
 2. **Lives.** When music plays or a timer runs, the notch widens just enough to show it: album art and a visualizer, or a countdown ring. A second live activity gets its own bubble.
 3. **Peeks.** Events slide out for about three seconds: a finished download, a plugged-in charger, Caps Lock, a new track. Click a peek to open what it's about.
-4. **Opens.** Hover, click or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>N</kbd> for the full panel on frosted glass. It closes as soon as your mouse leaves.
+4. **Opens.** Hover, click or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>N</kbd> for the full panel on frosted glass. Choose **All** for the grouped page list. The gear opens Settings. Click the pin beside it to keep the panel open while you work. The last pinned page reopens on a normal restart without taking keyboard focus. Unpin to resume auto-close. Closing the panel clears the pin.
 
 ## Modules
 
@@ -64,20 +64,29 @@ Each module is a single Rust file that sleeps until Windows tells it something c
 
 | Module | What it does | Built on |
 | --- | --- | --- |
-| **Media** | Artwork, title and controls for whatever is playing. The visualizer takes its color from the album art. | System Media Transport Controls |
-| **Timer** | Timers and a stopwatch, with a countdown ring in the notch and a chime when done. | Ticks only while running |
+| **Media** | Dedicated Music Player tab + Home card with album-art accent, multi-player session switcher, Shuffle & Repeat toggles, seekable timeline, and Ask AI / Copy track. | System Media Transport Controls |
+| **Timer** | Timers, Pomodoro work/break cycles (with Skip phase), Focus Mode peek suppression, and a stopwatch with split Laps, plus a countdown ring and done chime. | Ticks only while running |
 | **Downloads** | Browser downloads with size and speed, and a peek when they finish. Open the file or its folder. | `ReadDirectoryChangesW` |
 | **Clipboard** | Your recent copies: text, links, files and images. Click one to copy it again. | Memory only, skips password managers |
 | **Shelf** | Drop files on the notch to park them, then drag them out into any folder or app later. | OLE drag and drop |
 | **Dictation** | Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> and speak. The text is typed into the app you were using. | WASAPI capture, Whisper on Groq |
-| **Ask AI** | A quick prompt with streamed answers and follow-ups. | OpenRouter, any model |
+| **Ask AI** | Quick prompt with streamed answers, 5 Clipboard presets (*Summarize*, *Grammar*, *Explain*, *Review*, *Commit*), provider switcher, token/latency badge, and Save to Notes. | OpenRouter, Google Gemini API, or local Ollama / LM Studio |
+| **Agents & AI Hub** | Tracks Antigravity turns/tools, Claude Code `history.jsonl` / daemon / hooks + 1-click Hook Installer, Ask AI usage, and a clickable live agent notification feed. | `FindFirstChangeNotificationW`, Claude hooks |
+| **Universal Apps** | macOS-style app awareness across IDEs, Browsers, Meetings (Teams/Zoom/Discord/Meet Call pill), and Media; running windows switcher & context quick actions. | `SetWinEventHook`, `EnumWindows` |
+| **Quick Controls** | Keep Awake (Caffeine), Mic Mute, Speaker Output Mute, live Volume/Brightness/Mic Gain sliders, Screen Snip, Dark/Light Theme toggle, Task Mgr, and Lock PC. | `SetThreadExecutionState`, `IAudioEndpointVolume`, WMI, Registry |
+| **Quick Notes** | Scratchpad and mini to-do list persisted to `%APPDATA%\DynamicNotch\notes.json` with a Home task count tile. | JSON persistence |
+| **Weather** | Live temperature and condition on the Home clock card and header indicator pill. | Keyless Open-Meteo (`refresh_mins`) |
+| **Notifications** | Unified Action Center & Agent Notification inbox with `All / Agents / System` filters, relative timestamps, Focus Mode toggle, click-to-focus, and per-app mute. | `UserNotificationListener` |
+| **Network Speed** | Live Download/Upload throughput, peak speeds, session byte totals, and 28-sample sparklines sampled only while the notch is open. | `GetIfTable2` |
+| **Tools / Utilities** | Instant math & unit/base calculator (`125*4.5`, `72 f to c`, `255 to hex`), 16-char password & UUID v4 generators, and Screen Color Eyedropper (`#RRGGBB`). | Pure Rust evaluator, GDI `GetPixel` |
+| **Settings** | In-app visual Settings tab for toggles, draggable sliders, Floating Dynamic Island mode, ambient shadow, idle bar style, glow, and theme presets. | Comment-preserving `config::set_value` |
 | **Mic & Camera** | A dot whenever an app uses your microphone or camera, and a peek naming it. | Capability consent store |
 | **Dev Servers** | Local dev servers on localhost as they start, each with an Open button. | TCP listener table |
 | **Lock Keys** | A short peek when Caps Lock, Num Lock or Scroll Lock changes. | Raw keyboard input |
 | **Battery** | Level and charging state in the header, with peeks for plugged in, unplugged, low and full. | `WM_POWERBROADCAST` |
 | **Volume & Brightness** | Replaces the Windows volume flyout with a notch peek; brightness changes on the built-in display peek too. | `IAudioEndpointVolume`, WMI |
 | **Bluetooth** | Connect and disconnect peeks with the device's battery level, plus a low-battery warning. | `DeviceWatcher`, GATT Battery Service |
-| **System Stats** | CPU, RAM and GPU load on the home page, sampled only while the notch is open. | `GetSystemTimes`, PDH GPU counters |
+| **System Stats** | CPU, RAM and GPU load, sampled only while the tile is visible on Home. | `GetSystemTimes`, PDH GPU counters |
 | **Claude Code** | Tells you when Claude finishes or needs you. Click the peek to bring its terminal back. | Stop and Notification hooks |
 
 ## Install
@@ -103,11 +112,28 @@ To update, quit the notch from the tray and replace the exe. Your settings live 
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> | Dictate: tap to start and stop, or hold to talk |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> | Timer |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> | Clipboard history |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>J</kbd> *(optional)* | Quick Notes & To-Do (`notes` in `[hotkeys]`) |
 | Volume keys | Volume peek instead of the Windows flyout |
 
-Every shortcut can be changed or turned off in the `[hotkeys]` section of the config. Play/pause has no default shortcut.
+Open with the toggle shortcut, then press **Ctrl+Tab** or **Ctrl+Shift+Tab** to cycle through enabled pages. **Esc** closes the panel. Hovering over an editor leaves focus in your current application until you click the input.
+
+Global shortcuts can be changed or turned off in `[hotkeys]`. Play/pause and pin have no default bindings.
 
 ## Configuration
+
+Open the gear to adjust the notch.
+
+| Tab | What you can change |
+| --- | --- |
+| Style | Appearance, hover behavior, floating mode, themes and idle shape |
+| Motion | Lightweight mode, reduced motion, animation speed and opening the active task |
+| Home | Drag widgets to change their priority. The first four available widgets appear alongside music or the clock. Reset restores the default order. |
+| Modules | Turn individual features on or off. Settings stays available here. |
+| Display | Preview width, scale and horizontal position. Choose Primary, Follow focus or click Display to cycle through screens. Each display number remembers its own offset. |
+
+Lightweight mode skips blur, shadows, glow, animated music bars and GPU sampling. It slows CPU and memory updates to once every two seconds and leaves your style choices intact. Reduce motion makes page changes instant. Both settings are optional.
+
+In Notifications, **×** moves an item to **History**. Use **+** to restore it. Clear removes the items in the current view. Dismissed entries share the existing in-memory history limit and expire when the process closes.
 
 Settings live in `%APPDATA%\DynamicNotch\config.toml`, which is created with comments on first start. Changes apply as soon as you save the file. Open it from the tray with **Edit settings…**.
 
@@ -117,8 +143,17 @@ monitor = "primary"        # "primary", "active" (follow the focused window) or 
 expand_on_hover = true
 idle_style = "notch"       # "notch", "pill" (slim line when idle) or "hidden"
 hide_in_fullscreen = true
+smart_expand = true
+lightweight = false
+home_order = ["timer", "downloads", "notes", "controls", "stats"]
+
+[general.monitor_offsets]
+1 = 0
+2 = -120                   # horizontal position in DIPs relative to the center
 
 [appearance]
+reduced_motion = false
+animation_speed = 1.0
 blur = true
 bounce = 0.3               # 0 = no overshoot ... 1 = very bouncy
 accent = "auto"            # from the album art, or "#RRGGBB"
@@ -126,6 +161,7 @@ scale = 1.0
 
 [hotkeys]
 toggle = "Ctrl+Alt+N"
+pin = ""                   # optional, for example "Ctrl+Alt+P"
 ai = "Ctrl+Alt+Space"
 dictate = "Ctrl+Alt+D"
 
@@ -166,6 +202,8 @@ dynamic-notch progress "Rendering" 42          # 0-100, then "done" or "cancel"
 dynamic-notch timer 25                          # start a 25 minute timer, 0 resets
 dynamic-notch ask "convert 72F to C"            # ask the AI
 dynamic-notch expand timer                      # open the notch on a tab
+dynamic-notch pin settings                      # keep Settings open for tweaks
+dynamic-notch unpin                             # resume automatic closing
 dynamic-notch toggle | expand | collapse | ai | reload | quit
 ```
 
@@ -188,16 +226,15 @@ It stays quiet while you're looking at the terminal Claude runs in, and peeks wh
 
 ## Performance
 
-Dynamic Notch is written in Rust directly on the Windows compositor. Nothing is drawn unless something changes, and the music visualizer is animated by the compositor itself, so playback costs no CPU either.
+Dynamic Notch uses Direct2D and the Windows compositor. The frame scheduler sleeps between updates. CPU and memory usage depend on the display, driver, enabled modules and foreground activity.
 
-| | |
-| --- | --- |
-| Idle CPU | 0 ms per 10 s |
-| Memory | about 25 MB private, idle |
-| Download | about 1.5 MB, no runtime needed |
-| Startup | 0.35 s to first frame |
+To measure a local release build with Python and `psutil`, quit the running notch and run the following commands. The script uses a temporary profile with weather, clipboard and notifications off. It reports process memory, handles and thread counts during repeated navigation, then measures CPU with Settings pinned and with the panel collapsed.
 
-<sub>Measured on an ARM64 laptop at 4K and 150% scaling, release build.</sub>
+```powershell
+cargo build --release --locked
+python tests_e2e/profile_dashboard.py --cycles 20
+python tests_e2e/profile_dashboard.py --cycles 20 --lightweight
+```
 
 ## Privacy
 

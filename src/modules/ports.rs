@@ -115,7 +115,7 @@ pub struct Ports {
     /// Last time each port was seen as a dev server.
     seen: HashMap<u16, Instant>,
     initialized: bool,
-    running: bool,
+    quit: Option<std::sync::Arc<super::WatchStop>>,
     copied: Option<(u16, Instant)>,
     hwnd: SendHwnd,
     bus: Option<Bus>,
@@ -128,7 +128,7 @@ impl Ports {
             servers: Vec::new(),
             seen: HashMap::new(),
             initialized: false,
-            running: false,
+            quit: None,
             copied: None,
             hwnd: SendHwnd(0),
             bus: None,
@@ -186,12 +186,18 @@ impl Module for Ports {
     fn start(&mut self, cx: &mut Cx) {
         self.hwnd = cx.hwnd;
         self.bus = Some(cx.bus.clone());
-        if self.running {
-            return;
-        }
-        self.running = true;
+        let Some(quit) = super::WatchStop::new() else { return };
+        self.quit = Some(quit.clone());
         let bus = cx.bus.clone();
-        let _ = std::thread::Builder::new().name("ports".into()).spawn(move || worker(bus));
+        let _ = std::thread::Builder::new().name("ports".into()).spawn(move || worker(bus, quit));
+    }
+
+    fn stop(&mut self) {
+        if let Some(quit) = self.quit.take() {
+            quit.signal();
+        }
+        self.initialized = false;
+        self.servers.clear();
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -239,6 +245,15 @@ impl Module for Ports {
                 self.fetch_title(&self.servers[i]);
             }
             cx.fx.redraw = true;
+        }
+    }
+
+    fn next_tick(&self) -> Option<Instant> {
+        self.copied.map(|(_, t)| t + Duration::from_millis(1500))
+    }
+    fn on_tick(&mut self, cx: &mut Cx) {
+        if self.next_tick().is_some_and(|t| t <= cx.now) {
+            self.copied = None;
         }
     }
 
@@ -317,9 +332,6 @@ impl Module for Ports {
                 self.copied = Some((port, Instant::now()));
             }
         }
-        if copied.is_some() {
-            ui.animate(); // let the check mark time out
-        }
     }
 }
 
@@ -361,7 +373,7 @@ fn html_title(html: &str) -> Option<String> {
 // Worker
 // ---------------------------------------------------------------------------
 
-fn worker(bus: Bus) {
+fn worker(bus: Bus, quit: std::sync::Arc<super::WatchStop>) {
     let mut names: HashMap<u32, (String, String)> = HashMap::new();
     let mut last: Option<Vec<Listener>> = None;
     loop {
@@ -388,7 +400,12 @@ fn worker(bus: Bus) {
             bus.to_module(ID, PortsMsg::Snapshot(out.clone()));
             last = Some(out);
         }
-        std::thread::sleep(SCAN_EVERY);
+        if unsafe {
+            windows::Win32::System::Threading::WaitForSingleObject(quit.handle(), SCAN_EVERY.as_millis() as u32)
+        } != windows::Win32::Foundation::WAIT_TIMEOUT
+        {
+            return;
+        }
     }
 }
 

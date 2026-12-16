@@ -13,6 +13,8 @@ pub enum Action {
     Clipboard,
     PlayPause,
     Dictate,
+    Notes,
+    Pin,
 }
 
 const BASE_ID: i32 = 0x4E00;
@@ -102,6 +104,8 @@ pub fn register_all(hwnd: HWND, cfg: &HotkeyCfg) -> (Vec<Registered>, Vec<String
         (Action::Clipboard, &cfg.clipboard),
         (Action::PlayPause, &cfg.play_pause),
         (Action::Dictate, &cfg.dictate),
+        (Action::Notes, &cfg.notes),
+        (Action::Pin, &cfg.pin),
     ];
     for (i, (action, s)) in list.iter().enumerate() {
         if s.trim().is_empty() {
@@ -127,6 +131,20 @@ pub fn unregister_all(hwnd: HWND) {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), BASE_ID + i);
         }
+    }
+}
+
+pub fn action_for_id(id: i32) -> Option<Action> {
+    match id - BASE_ID {
+        0 => Some(Action::Toggle),
+        1 => Some(Action::Ai),
+        2 => Some(Action::Timer),
+        3 => Some(Action::Clipboard),
+        4 => Some(Action::PlayPause),
+        5 => Some(Action::Dictate),
+        6 => Some(Action::Notes),
+        7 => Some(Action::Pin),
+        _ => None,
     }
 }
 

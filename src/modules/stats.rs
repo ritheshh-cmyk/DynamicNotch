@@ -1,8 +1,6 @@
 //! System stats tile: CPU, RAM and GPU load on the home page.
 //!
-//! Sampled once a second and only while the notch is open: the worker
-//! blocks until the notch expands, samples until it collapses, then blocks
-//! again. CPU comes from GetSystemTimes deltas, RAM from GlobalMemoryStatusEx
+//! The sampler exists only while this tile is on screen. CPU comes from GetSystemTimes deltas, RAM from GlobalMemoryStatusEx
 //! and GPU from the "GPU Engine" performance counters Task Manager reads
 //! (the busiest engine wins, like Task Manager's GPU column).
 
@@ -20,7 +18,7 @@ use windows::Win32::System::Performance::{
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
-use super::{CardSize, Cx, Module, ModuleId, SystemEvent};
+use super::{CardSize, Cx, Module, ModuleId};
 use crate::bus::Bus;
 use crate::gfx::{Icon, TextStyle};
 use crate::ui::Ui;
@@ -38,19 +36,15 @@ struct Sample {
     gpu: Option<f32>,
 }
 
-enum Cmd {
-    Run(bool),
-    Quit,
-}
-
 pub struct Stats {
-    tx: Option<Sender<Cmd>>,
+    tx: Option<Sender<()>>,
+    lightweight: bool,
     sample: Option<Sample>,
 }
 
 impl Stats {
     pub fn new() -> Self {
-        Self { tx: None, sample: None }
+        Self { tx: None, sample: None, lightweight: false }
     }
 }
 
@@ -65,23 +59,24 @@ impl Module for Stats {
         Icon::Pulse
     }
 
-    fn start(&mut self, cx: &mut Cx) {
+    fn set_card_visible(&mut self, visible: bool, bus: &Bus, lightweight: bool) {
+        if !visible || lightweight != self.lightweight {
+            self.stop();
+        }
+        if !visible || self.tx.is_some() {
+            return;
+        }
+        self.lightweight = lightweight;
         let (tx, rx) = channel();
-        let bus = cx.bus.clone();
-        let _ = std::thread::Builder::new().name("stats".into()).spawn(move || worker(rx, bus));
-        self.tx = Some(tx);
+        let bus = bus.clone();
+        if std::thread::Builder::new().name("stats".into()).spawn(move || worker(rx, bus, lightweight)).is_ok() {
+            self.tx = Some(tx);
+        }
     }
 
     fn stop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Cmd::Quit);
-        }
-    }
-
-    fn on_system(&mut self, ev: &SystemEvent, _cx: &mut Cx) {
-        if let (SystemEvent::Expanded(open), Some(tx)) = (ev, &self.tx) {
-            let _ = tx.send(Cmd::Run(*open));
-        }
+        self.tx = None;
+        self.sample = None;
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -96,6 +91,7 @@ impl Module for Stats {
     }
 
     fn draw_card(&mut self, ui: &mut Ui, r: Rect) {
+        ui.fx.stats_visible = true;
         ui.card(r, false);
         let s = self.sample;
         let cols: [(&str, Option<f32>, String); 3] = [
@@ -103,13 +99,14 @@ impl Module for Stats {
             ("RAM", s.map(|s| s.ram), pct(s.map(|s| s.ram))),
             ("GPU", s.and_then(|s| s.gpu), pct(s.and_then(|s| s.gpu))),
         ];
-        let inner = r.inset_xy(12.0, 0.0);
-        let gap = 12.0;
-        let cw = (inner.w - 2.0 * gap) / 3.0;
-        let label = TextStyle::new(10.5, palette::TEXT_FAINT).semibold();
-        let value = TextStyle::new(12.0, palette::TEXT).semibold().display().right();
+        let inner = r.inset_xy(10.0, 0.0);
+        let gap = if r.w < 220.0 { 6.0 } else { 12.0 };
+        let n = if self.lightweight { 2 } else { 3 };
+        let cw = (inner.w + gap) / n as f32 - gap;
+        let label = TextStyle::new(if r.w < 220.0 { 9.5 } else { 10.5 }, palette::TEXT_DIM).semibold();
+        let value = TextStyle::new(if r.w < 220.0 { 10.5 } else { 12.0 }, palette::TEXT).semibold().display().right();
         let top = r.cy() - 11.0;
-        for (i, (name, frac, text)) in cols.iter().enumerate() {
+        for (i, (name, frac, text)) in cols.iter().take(n).enumerate() {
             let x = inner.x + i as f32 * (cw + gap);
             ui.p.text(name, Rect::new(x, top, cw, 14.0), &label);
             ui.p.text(text, Rect::new(x, top, cw, 14.0), &value);
@@ -136,59 +133,28 @@ fn load_color(v: f32) -> Color {
 // Worker
 // ---------------------------------------------------------------------------
 
-fn worker(rx: Receiver<Cmd>, bus: Bus) {
+fn worker(rx: Receiver<()>, bus: Bus, lightweight: bool) {
     let mut cpu = CpuMeter::default();
-    // opened on first use: Windows loads its GPU counter provider then
-    // (~0.2 s of CPU once per process), later samples take ~1 ms
-    let mut gpu: Option<Option<GpuMeter>> = None;
-    let mut wait: Option<Duration> = None;
-    // last whole percentages sent: unchanged readings cost no redraw
-    let mut shown: Option<[i32; 3]> = None;
-    loop {
-        let cmd = match wait {
-            Some(d) => match rx.recv_timeout(d) {
-                Ok(c) => Some(c),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            },
-            None => match rx.recv() {
-                Ok(c) => Some(c),
-                Err(_) => return,
-            },
-        };
-        match cmd {
-            Some(Cmd::Quit) => return,
-            Some(Cmd::Run(false)) => wait = None,
-            Some(Cmd::Run(true)) => {
-                if wait.is_none() {
-                    // prime the rate counters; the first real sample follows shortly
-                    cpu.sample();
-                    if let Some(g) = gpu.get_or_insert_with(GpuMeter::open) {
-                        g.sample();
-                    }
-                    wait = Some(FIRST);
-                }
-            }
-            None => {
-                let mut s = Sample {
-                    cpu: cpu.sample(),
-                    gpu: gpu.as_mut().and_then(|g| g.as_mut()?.sample()),
-                    ..Default::default()
-                };
-                let mut m =
-                    MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-                if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() && m.ullTotalPhys > 0 {
-                    s.ram = (m.ullTotalPhys - m.ullAvailPhys) as f32 / m.ullTotalPhys as f32;
-                }
-                let pct = |v: f32| (v * 100.0).round() as i32;
-                let now = [pct(s.cpu), pct(s.ram), s.gpu.map_or(-1, pct)];
-                if shown != Some(now) {
-                    shown = Some(now);
-                    bus.to_module(ID, s);
-                }
-                wait = Some(INTERVAL);
-            }
+    cpu.sample();
+    let mut gpu = if lightweight { None } else { GpuMeter::open() };
+    if let Some(g) = &mut gpu {
+        g.sample();
+    }
+    let mut wait = FIRST;
+    let mut shown = None;
+    while matches!(rx.recv_timeout(wait), Err(RecvTimeoutError::Timeout)) {
+        let mut s = Sample { cpu: cpu.sample(), gpu: gpu.as_mut().and_then(GpuMeter::sample), ..Default::default() };
+        let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() && m.ullTotalPhys > 0 {
+            s.ram = (m.ullTotalPhys - m.ullAvailPhys) as f32 / m.ullTotalPhys as f32;
         }
+        let pct = |v: f32| (v * 100.0).round() as i32;
+        let now = [pct(s.cpu), pct(s.ram), s.gpu.map_or(-1, pct)];
+        if shown != Some(now) {
+            shown = Some(now);
+            bus.to_module(ID, s);
+        }
+        wait = if lightweight { INTERVAL * 2 } else { INTERVAL };
     }
 }
 

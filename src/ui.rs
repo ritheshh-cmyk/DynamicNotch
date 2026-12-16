@@ -38,6 +38,8 @@ pub struct Ui<'p, 'a> {
     pub hot: bool,
     /// Interaction is disabled while content is fading (prevents misclicks).
     pub interactive: bool,
+    pub display: (usize, usize),
+    pub keyboard: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +108,22 @@ impl<'p, 'a> Ui<'p, 'a> {
         }
     }
 
+    /// Track a drag that started on the slider, including a release past its ends.
+    pub fn slider_fraction(&mut self, track: Rect) -> Option<f32> {
+        let hit = track.inset_xy(-6.0, 0.0);
+        if self.hovered(hit) {
+            self.hot = true;
+        }
+        if !self.interactive {
+            return None;
+        }
+        let (start, current) = self.input.click.or_else(|| Some((self.input.down?, self.input.mouse?)))?;
+        if !hit.contains(start.0, start.1) {
+            return None;
+        }
+        Some(((current.0 - track.x) / track.w).clamp(0.0, 1.0))
+    }
+
     pub fn right_clicked(&self, r: Rect) -> bool {
         self.interactive && self.input.right_click.is_some_and(|(x, y)| r.contains(x, y))
     }
@@ -150,9 +168,8 @@ impl<'p, 'a> Ui<'p, 'a> {
         let rr = if pressed { r.inset(1.0) } else { r };
         self.p.fill_rounded(rr, style.radius.min(r.h * 0.5), bg);
         let ts = TextStyle::new((r.h * 0.42).clamp(10.0, 15.0), style.fg).medium().center();
-        match icon {
-            Some(ic) => {
-                let (tw, _) = self.p.measure(label, &ts);
+        match icon.map(|ic| (ic, self.p.measure(label, &ts).0)) {
+            Some((ic, tw)) if tw + r.h * 0.5 + 14.0 <= r.w => {
                 let is = r.h * 0.5;
                 let total = is + 6.0 + tw;
                 let x = r.cx() - total * 0.5;
@@ -160,9 +177,28 @@ impl<'p, 'a> Ui<'p, 'a> {
                 let tr = Rect::new(x + is + 6.0, r.y, tw + 2.0, r.h);
                 self.p.text(label, tr, &TextStyle { align: crate::gfx::Align::Start, ..ts });
             }
-            None => self.p.text(label, r, &ts),
+            _ => self.p.text(label, r.inset_xy(3.0, 0.0), &ts),
         }
         self.clicked(r)
+    }
+
+    /// The caret is a byte offset. Keep it visible even for long, multi-byte input.
+    pub fn editor_text(&mut self, r: Rect, text: &str, caret: usize, selected: bool, style: TextStyle, accent: Color) {
+        let Some(before) = text.get(..caret) else { return };
+        let x = if before.is_empty() { 0.0 } else { self.p.measure(before, &style).0 };
+        let shift = (x - r.w + 4.0).max(0.0);
+        self.p.push_clip(r);
+        if !text.is_empty() {
+            let width = if caret == text.len() { x } else { self.p.measure(text, &style).0 };
+            if self.keyboard && selected {
+                self.p.fill_rounded(Rect::new(r.x - shift, r.cy() - 10.0, width, 20.0), 4.0, accent.with_a(0.35));
+            }
+            self.p.text(text, Rect::new(r.x - shift, r.y, width + 20.0, r.h), &style);
+        }
+        if self.keyboard && !selected {
+            self.p.fill_rect(Rect::new(r.x + x - shift, r.cy() - 9.0, 1.5, 18.0), accent);
+        }
+        self.p.pop_clip();
     }
 
     /// Thin capsule progress bar.
@@ -180,6 +216,10 @@ impl<'p, 'a> Ui<'p, 'a> {
     pub fn progress_indeterminate(&mut self, r: Rect, color: Color) {
         let rad = r.h * 0.5;
         self.p.fill_rounded(r, rad, Color::white(0.14));
+        if self.cfg.appearance.reduced_motion || self.cfg.general.lightweight {
+            self.p.fill_rounded(r, rad, color.with_a(0.45));
+            return;
+        }
         let t = (self.now.elapsed().as_secs_f32() + epoch_secs()) % 1.6 / 1.6;
         let seg = r.w * 0.32;
         let x = r.x - seg + (r.w + seg) * t;
@@ -207,7 +247,7 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     /// Section header: small dim caps text.
     pub fn caption(&mut self, s: &str, r: Rect) {
-        self.p.text(s, r, &TextStyle::new(11.0, palette::TEXT_FAINT).semibold());
+        self.p.text(s, r, &TextStyle::new(11.0, palette::TEXT_DIM).semibold());
     }
 
     /// Empty-state placeholder: icon + message centered in `r`.

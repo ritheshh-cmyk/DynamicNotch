@@ -189,8 +189,9 @@ impl Host {
     }
 
     /// Position the blur behind the notch body (pixel coordinates).
-    /// The rounded rect extends above the window so only the bottom corners are round.
-    pub fn set_backdrop(&mut self, body_px: Rect, radius_px: f32, opacity: f32) {
+    /// When attached (`!floating`), the rounded rect extends above the window so
+    /// only the bottom corners are round; when floating, all four corners are round.
+    pub fn set_backdrop(&mut self, body_px: Rect, radius_px: f32, opacity: f32, floating: bool) {
         let visible = opacity > 0.002;
         if visible != self.backdrop_visible {
             let _ = self.backdrop.SetIsVisible(visible);
@@ -200,8 +201,13 @@ impl Host {
             return;
         }
         let r = radius_px.max(0.0);
-        let _ = self.backdrop_geom.SetOffset(v2(body_px.x, body_px.y - r));
-        let _ = self.backdrop_geom.SetSize(v2(body_px.w, body_px.h + r));
+        if floating {
+            let _ = self.backdrop_geom.SetOffset(v2(body_px.x, body_px.y));
+            let _ = self.backdrop_geom.SetSize(v2(body_px.w, body_px.h));
+        } else {
+            let _ = self.backdrop_geom.SetOffset(v2(body_px.x, body_px.y - r));
+            let _ = self.backdrop_geom.SetSize(v2(body_px.w, body_px.h + r));
+        }
         let _ = self.backdrop_geom.SetCornerRadius(v2(r, r));
         let _ = self.backdrop.SetOpacity(opacity);
     }

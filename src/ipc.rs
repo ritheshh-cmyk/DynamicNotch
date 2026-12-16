@@ -23,13 +23,22 @@ pub const COPYDATA_MAGIC: usize = 0x4E4F_5443; // "NOTC"
 pub const HELP: &str = "Dynamic Notch — a MacBook-style notch for Windows
 
 USAGE:
-  dynamic-notch                      start (or bring up) the notch
-  dynamic-notch notify <title> [body]
+  dynamic-notch                                  start (or bring up) the notch
+  dynamic-notch notify <title> [body]            show a notification peek & record in inbox
   dynamic-notch progress <name> <0-100|done|cancel>
-  dynamic-notch timer <minutes>
-  dynamic-notch ask <prompt>         ask the AI (OpenRouter)
-  dynamic-notch claude [--always]    Claude Code hook (reads the hook JSON on stdin)
-  dynamic-notch toggle | expand | collapse | ai | reload | quit
+  dynamic-notch timer <minutes>                  start a countdown timer (0 resets)
+  dynamic-notch pomodoro [start|stop|skip]       start/control Pomodoro work/break cycles
+  dynamic-notch focus [on|off|toggle]            suppress non-urgent peeks while working
+  dynamic-notch controls <awake|mic|mute|snip|lock> [on|off|toggle]
+  dynamic-notch notes <add|clear> [text]         add or clear Quick Notes & To-Do items
+  dynamic-notch tools <calc|uuid|pass> [expr]    math/unit calc or UUID/password generator
+  dynamic-notch agent <src> <ev> <title> [body]  post Antigravity/AI agent status notification
+  dynamic-notch ask <prompt>                     ask the AI (OpenRouter / Gemini / Local)
+  dynamic-notch ai <summarize|grammar|explain>   run one-click AI action on clipboard text
+  dynamic-notch claude [--always]                Claude Code hook (reads JSON on stdin)
+  dynamic-notch expand [page]                    open on home|media|agents|apps|tools|ai|...
+  dynamic-notch pin [page] | unpin              keep the panel open or resume auto-close
+  dynamic-notch toggle | collapse | reload | quit
 ";
 
 /// Returns the mutex handle if we are the first instance.

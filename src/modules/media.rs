@@ -15,6 +15,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::DataReader;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
@@ -23,15 +24,60 @@ use windows_future::IAsyncOperation;
 use super::{Activity, CardSize, Cx, Module, ModuleId, Peek, Slot, SystemEvent};
 use crate::bus::Bus;
 use crate::gfx::{image, Icon, ImageData, TextStyle};
+use crate::sys::clip;
 use crate::ui::{ButtonStyle, Ui};
-use crate::util::{format_duration, palette, Color, Rect};
+use crate::util::{format_duration, palette, truncate_chars, Color, Rect, SendHwnd};
 
 const ID: ModuleId = "media";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    fn from_win(mode: MediaPlaybackAutoRepeatMode) -> Self {
+        match mode {
+            MediaPlaybackAutoRepeatMode::List => Self::All,
+            MediaPlaybackAutoRepeatMode::Track => Self::One,
+            _ => Self::Off,
+        }
+    }
+
+    fn to_win(self) -> MediaPlaybackAutoRepeatMode {
+        match self {
+            Self::Off => MediaPlaybackAutoRepeatMode::None,
+            Self::All => MediaPlaybackAutoRepeatMode::List,
+            Self::One => MediaPlaybackAutoRepeatMode::Track,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::All => "All",
+            Self::One => "1",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
     active: bool,
+    aumid: String,
     app: String,
+    sessions: Vec<(String, String)>,
     title: String,
     artist: String,
     playing: bool,
@@ -41,6 +87,10 @@ struct Snapshot {
     can_seek: bool,
     can_next: bool,
     can_prev: bool,
+    shuffle: bool,
+    repeat: RepeatMode,
+    can_shuffle: bool,
+    can_repeat: bool,
     art: Option<ImageData>,
 }
 
@@ -50,6 +100,9 @@ enum Cmd {
     Next,
     Prev,
     Seek(f64),
+    ToggleShuffle,
+    CycleRepeat,
+    SwitchSession(usize),
     Quit,
 }
 
@@ -59,10 +112,15 @@ pub struct Media {
     tx: Option<Sender<Cmd>>,
     paused_at: Option<Instant>,
     expanded: bool,
+    visible_page: bool,
+    progress_ms: u64,
     linger: Duration,
     first: bool,
     /// Optimistic UI state after a click, until the worker confirms.
     pending_playing: Option<(bool, Instant)>,
+    hwnd: SendHwnd,
+    scrub_frac: Option<f32>,
+    copied_at: Option<Instant>,
 }
 
 impl Media {
@@ -73,9 +131,14 @@ impl Media {
             tx: None,
             paused_at: None,
             expanded: false,
+            visible_page: false,
+            progress_ms: 500,
             linger: Duration::from_secs(20),
             first: true,
             pending_playing: None,
+            hwnd: SendHwnd::new(Default::default()),
+            scrub_frac: None,
+            copied_at: None,
         }
     }
 
@@ -130,6 +193,7 @@ impl Module for Media {
     }
 
     fn start(&mut self, cx: &mut Cx) {
+        self.hwnd = cx.hwnd;
         self.linger = Duration::from_secs(cx.cfg.media.linger_after_pause_secs as u64);
         let (tx, rx) = channel();
         let bus = cx.bus.clone();
@@ -142,6 +206,8 @@ impl Module for Media {
         self.send(Cmd::Quit);
         self.tx = None;
         self.snap = Snapshot::default();
+        self.scrub_frac = None;
+        self.copied_at = None;
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -182,14 +248,36 @@ impl Module for Media {
                 self.pending_playing = None;
             }
         }
+        if !s.active || !s.can_seek {
+            self.scrub_frac = None;
+        }
+        cx.fx.redraw = self.visible_page
+            || track_changed
+            || self.snap.active != s.active
+            || self.snap.playing != s.playing
+            || self.snap.art.as_ref().map(|a| a.id) != s.art.as_ref().map(|a| a.id);
         self.snap = s;
         self.stamp = Instant::now();
-        cx.fx.redraw = true;
     }
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
-            SystemEvent::Expanded(e) => self.expanded = *e,
+            SystemEvent::Page(page) => {
+                self.visible_page = matches!(page, Some("home" | ID));
+                self.progress_ms = if cx.cfg.general.lightweight || cx.cfg.appearance.reduced_motion {
+                    1000
+                } else if *page == Some(ID) {
+                    250
+                } else {
+                    500
+                };
+            }
+            SystemEvent::Expanded(e) => {
+                self.expanded = *e;
+                if !*e {
+                    self.scrub_frac = None;
+                }
+            }
             SystemEvent::ConfigReloaded => {
                 self.linger = Duration::from_secs(cx.cfg.media.linger_after_pause_secs as u64)
             }
@@ -204,8 +292,8 @@ impl Module for Media {
     }
 
     fn next_tick(&self) -> Option<Instant> {
-        if self.expanded && self.snap.active && self.snap.playing {
-            return Some(Instant::now() + Duration::from_millis(500));
+        if self.visible_page && self.snap.active && self.snap.playing {
+            return Some(Instant::now() + Duration::from_millis(self.progress_ms));
         }
         // when the paused linger expires the activity disappears
         self.paused_at.map(|t| t + self.linger).filter(|t| *t > Instant::now())
@@ -242,17 +330,22 @@ impl Module for Media {
 
     fn draw_card(&mut self, ui: &mut Ui, r: Rect) {
         ui.card(r, false);
+        let accent = self.accent().brighten_for_dark();
+        ui.p.fill_rounded(r, 14.0, accent.with_a(0.09));
         let pad = 12.0;
-        let art_s = (r.h - 2.0 * pad).min(r.w * 0.42);
-        let art = Rect::new(r.x + pad, r.y + pad, art_s, art_s);
-        match &self.snap.art {
-            Some(img) => ui.p.image(img, art, 14.0, 1.0),
-            None => {
-                ui.p.fill_rounded(art, 14.0, Color::white(0.08));
-                ui.p.icon(Icon::Music, art.center_square(art_s * 0.4), palette::TEXT_FAINT);
+        let art_s = (r.h - 2.0 * pad).min((r.w - 172.0).max(0.0));
+        let art = Rect::new(r.x + pad, r.cy() - art_s * 0.5, art_s, art_s);
+        if art_s >= 54.0 {
+            match &self.snap.art {
+                Some(img) => ui.p.image(img, art, 14.0, 1.0),
+                None => {
+                    ui.p.fill_rounded(art, 14.0, Color::white(0.08));
+                    ui.p.icon(Icon::Music, art.center_square(art_s * 0.4), palette::TEXT_FAINT);
+                }
             }
         }
-        let col = Rect::new(art.right() + 14.0, r.y + pad, r.right() - art.right() - 14.0 - pad, r.h - 2.0 * pad);
+        let start = if art_s >= 54.0 { art.right() + 14.0 } else { r.x + pad };
+        let col = Rect::new(start, r.y + pad, r.right() - start - pad, r.h - 2.0 * pad);
         let title = if self.snap.title.is_empty() { "Unknown title" } else { &self.snap.title };
         ui.p.text(title, Rect::new(col.x, col.y + 2.0, col.w, 20.0), &TextStyle::new(14.5, palette::TEXT).semibold());
         let sub = if !self.snap.artist.is_empty() {
@@ -265,7 +358,7 @@ impl Module for Media {
         ui.p.text(&sub, Rect::new(col.x, col.y + 22.0, col.w, 18.0), &TextStyle::new(12.5, palette::TEXT_DIM));
 
         // progress
-        let bar_y = col.y + 50.0;
+        let bar_y = col.y + 53.0;
         let pos = self.position();
         let dur = self.snap.duration;
         let bar = Rect::new(col.x, bar_y, col.w, 4.0);
@@ -273,7 +366,7 @@ impl Module for Media {
         let hit = bar.inset_xy(0.0, -8.0);
         let hover = self.snap.can_seek && dur > 0.0 && ui.hovered(hit);
         let bar_draw = if hover { Rect::new(bar.x, bar.y - 1.0, bar.w, 6.0) } else { bar };
-        ui.progress(bar_draw, frac, Color::white(0.85));
+        ui.progress(bar_draw, frac, accent);
         if self.snap.can_seek && dur > 0.0 {
             if let Some(f) = ui.clicked_at(hit) {
                 let target = f as f64 * dur;
@@ -313,6 +406,250 @@ impl Module for Media {
             self.send(Cmd::Next);
         }
     }
+
+    fn has_page(&self) -> bool {
+        true
+    }
+
+    fn page_height(&self, _width: f32) -> f32 {
+        172.0
+    }
+
+    fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
+        let header_h = 22.0;
+        let mut caption_w = r.w;
+
+        // Multi-session switcher pill on the top-right when > 1 session exists.
+        if self.snap.sessions.len() > 1 {
+            let n = self.snap.sessions.len();
+            let active_idx = self.snap.sessions.iter().position(|(aumid, _)| aumid == &self.snap.aumid).unwrap_or(0);
+            let app_name = self
+                .snap
+                .sessions
+                .get(active_idx)
+                .map(|(_, name)| name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Player");
+            let label = format!("{}/{} {}", active_idx + 1, n, truncate_chars(app_name, 14));
+            let label_style = TextStyle::new(11.0, palette::TEXT).medium().center();
+            let (tw, _) = ui.p.measure(&label, &label_style);
+            let mid_w = (tw + 14.0).clamp(56.0, 156.0);
+            let btn_w = 20.0;
+            let total_w = btn_w * 2.0 + mid_w;
+            let pill_r = Rect::new(r.right() - total_w, r.y, total_w, header_h);
+            caption_w = (pill_r.x - r.x - 10.0).max(80.0);
+
+            ui.p.fill_rounded(pill_r, 11.0, Color::white(0.08));
+            let prev_r = Rect::new(pill_r.x, pill_r.y, btn_w, header_h);
+            let mid_r = Rect::new(prev_r.right(), pill_r.y, mid_w, header_h);
+            let next_r = Rect::new(mid_r.right(), pill_r.y, btn_w, header_h);
+
+            let arrow_style = TextStyle::new(11.5, palette::TEXT_DIM).semibold().center();
+            if ui.hovered(prev_r) {
+                ui.hot = true;
+                ui.p.fill_rounded(prev_r, 11.0, Color::white(0.12));
+            }
+            ui.p.text("<", prev_r, &arrow_style);
+            if ui.clicked(prev_r) {
+                self.send(Cmd::SwitchSession((active_idx + n - 1) % n));
+            }
+
+            if ui.hovered(mid_r) {
+                ui.hot = true;
+                ui.p.fill_rounded(mid_r, 8.0, Color::white(0.08));
+            }
+            ui.p.text(&label, mid_r, &label_style);
+            if ui.clicked(mid_r) {
+                self.send(Cmd::SwitchSession((active_idx + 1) % n));
+            }
+
+            if ui.hovered(next_r) {
+                ui.hot = true;
+                ui.p.fill_rounded(next_r, 11.0, Color::white(0.12));
+            }
+            ui.p.text(">", next_r, &arrow_style);
+            if ui.clicked(next_r) {
+                self.send(Cmd::SwitchSession((active_idx + 1) % n));
+            }
+        }
+
+        let header_txt = if self.snap.active {
+            let app = if self.snap.app.is_empty() { "Player" } else { &self.snap.app };
+            format!("NOW PLAYING  \u{00B7}  {app}")
+        } else {
+            "MEDIA PLAYERS  \u{00B7}  NO ACTIVE STREAM".to_string()
+        };
+        ui.caption(&header_txt, Rect::new(r.x, r.y + 3.0, caption_w, 16.0));
+
+        let body_y = r.y + header_h + 8.0;
+        let body_h = (r.bottom() - body_y).max(0.0);
+        if !self.snap.active {
+            ui.empty_state(Rect::new(r.x, body_y, r.w, body_h), Icon::Music, "No active media session");
+            return;
+        }
+
+        let accent = self.accent().brighten_for_dark();
+        let art_s = body_h.min(158.0).min(r.w - 276.0);
+        let art = Rect::new(r.x, body_y + (body_h - art_s) * 0.5, art_s, art_s);
+        match &self.snap.art {
+            Some(img) => ui.p.image(img, art, 14.0, 1.0),
+            None => {
+                ui.p.fill_rounded(art, 14.0, Color::white(0.08));
+                ui.p.icon(Icon::Music, art.center_square(art_s * 0.4), palette::TEXT_FAINT);
+            }
+        }
+
+        let col_x = art.right() + 16.0;
+        let col = Rect::new(col_x, body_y, (r.right() - col_x).max(160.0), body_h);
+
+        // Quick action pills on the top-right of the detail column.
+        let copy_r = Rect::new(col.right() - 26.0, body_y, 26.0, 24.0);
+        let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        let copy_style = ButtonStyle::filled(Color::white(0.08))
+            .fg(if copied { palette::GREEN } else { palette::TEXT_DIM })
+            .radius(12.0)
+            .scale(0.56);
+        if ui.icon_button(copy_r, if copied { Icon::Check } else { Icon::Copy }, copy_style) {
+            let copy_text = match (self.snap.artist.trim(), self.snap.title.trim()) {
+                ("", "") => String::new(),
+                ("", t) => t.to_string(),
+                (a, "") => a.to_string(),
+                (a, t) => format!("{a} - {t}"),
+            };
+            if !copy_text.is_empty() && clip::set_text(self.hwnd.hwnd(), &copy_text) {
+                self.copied_at = Some(Instant::now());
+            }
+        }
+
+        let ask_w = 76.0;
+        let ask_r = Rect::new(copy_r.x - 6.0 - ask_w, body_y, ask_w, 24.0);
+        let title = if self.snap.title.is_empty() { "Unknown title" } else { &self.snap.title };
+        let artist = if self.snap.artist.is_empty() { "Unknown artist" } else { &self.snap.artist };
+        if ui.pill_button(ask_r, "Ask AI", Some(Icon::Sparkle), ButtonStyle::filled(accent.with_a(0.18)).fg(accent)) {
+            ui.fx.commands.push(("ask".into(), vec![format!("Tell me about the song {} by {}", title, artist)]));
+        }
+
+        let title_w = (ask_r.x - col.x - 10.0).max(60.0);
+        ui.p.text(
+            title,
+            Rect::new(col.x, body_y + 1.0, title_w, 22.0),
+            &TextStyle::new(15.5, palette::TEXT).semibold(),
+        );
+        let sub = if !self.snap.artist.is_empty() {
+            self.snap.artist.as_str()
+        } else if self.snap.app != title {
+            self.snap.app.as_str()
+        } else {
+            ""
+        };
+        ui.p.text(sub, Rect::new(col.x, body_y + 25.0, col.w, 18.0), &TextStyle::new(12.5, palette::TEXT_DIM));
+
+        // Interactive smooth timeline scrub bar.
+        let bar_y = body_y + 56.0;
+        let pos = self.position();
+        let dur = self.snap.duration;
+        let bar = Rect::new(col.x, bar_y, col.w, 5.0);
+        let hit = bar.inset_xy(0.0, -9.0);
+        let seekable = self.snap.can_seek && dur > 0.0;
+        let hover = seekable && ui.hovered(hit);
+        if hover {
+            ui.hot = true;
+        }
+        if seekable && ui.interactive {
+            if ui.input.down.is_some_and(|(dx, dy)| hit.contains(dx, dy)) {
+                if let Some((mx, _)) = ui.input.mouse {
+                    self.scrub_frac = Some(((mx - bar.x) / bar.w).clamp(0.0, 1.0));
+                    ui.hot = true;
+                }
+            } else if ui.input.down.is_none() {
+                if let Some(f) = ui.clicked_at(hit) {
+                    self.scrub_frac = None;
+                    let target = f as f64 * dur;
+                    self.snap.position = target;
+                    self.stamp = Instant::now();
+                    self.send(Cmd::Seek(target));
+                } else if let Some(f) = self.scrub_frac.take() {
+                    let target = f as f64 * dur;
+                    self.snap.position = target;
+                    self.stamp = Instant::now();
+                    self.send(Cmd::Seek(target));
+                }
+            }
+        } else {
+            self.scrub_frac = None;
+        }
+
+        let frac = self.scrub_frac.unwrap_or_else(|| if dur > 0.0 { (pos / dur) as f32 } else { 0.0 }).clamp(0.0, 1.0);
+        let display_pos = if self.scrub_frac.is_some() { frac as f64 * dur } else { pos };
+        let active_bar = hover || self.scrub_frac.is_some();
+        let bar_draw = if active_bar { Rect::new(bar.x, bar.y - 1.0, bar.w, 7.0) } else { bar };
+        ui.progress(bar_draw, frac, accent);
+        if active_bar {
+            let thumb = Rect::centered(bar.x + bar.w * frac, bar.cy(), 11.0, 11.0);
+            ui.p.fill_rounded(thumb, 5.5, Color::white(0.98));
+        }
+
+        if dur > 0.0 {
+            let ts = TextStyle::new(10.5, palette::TEXT_FAINT).display();
+            ui.p.text(&format_duration(display_pos), Rect::new(col.x, bar_y + 10.0, 64.0, 14.0), &ts);
+            ui.p.text(
+                &format!("-{}", format_duration((dur - display_pos).max(0.0))),
+                Rect::new(col.right() - 64.0, bar_y + 10.0, 64.0, 14.0),
+                &ts.right(),
+            );
+        }
+
+        // Bottom transport row: Shuffle pill, Prev, Play/Pause, Next, Repeat pill.
+        let cy = body_y + body_h - 19.0;
+        let pill_h = 26.0;
+        let shuf_r = Rect::new(col.x, cy - pill_h * 0.5, 56.0, pill_h);
+        let shuf_style = if self.snap.shuffle {
+            ButtonStyle::filled(accent.with_a(0.24)).fg(accent)
+        } else {
+            ButtonStyle::filled(Color::white(0.06)).fg(if self.snap.can_shuffle {
+                palette::TEXT_DIM
+            } else {
+                palette::TEXT_FAINT
+            })
+        };
+        if ui.pill_button(shuf_r, "Shuf", None, shuf_style) {
+            self.send(Cmd::ToggleShuffle);
+        }
+
+        let big = 38.0;
+        let small = 32.0;
+        let cx = col.cx();
+        let style = ButtonStyle::default().scale(0.5);
+        let prev = Rect::centered(cx - big * 0.5 - 12.0 - small * 0.5, cy, small, small);
+        let play = Rect::centered(cx, cy, big, big);
+        let next = Rect::centered(cx + big * 0.5 + 12.0 + small * 0.5, cy, small, small);
+        let dim = |on: bool| if on { palette::TEXT } else { palette::TEXT_FAINT };
+        if ui.icon_button(prev, Icon::Prev, style.fg(dim(self.snap.can_prev))) {
+            self.send(Cmd::Prev);
+        }
+        let pp = if self.playing() { Icon::Pause } else { Icon::Play };
+        if ui.icon_button(play, pp, ButtonStyle::filled(Color::white(0.14)).fg(palette::TEXT).scale(0.54)) {
+            self.toggle();
+        }
+        if ui.icon_button(next, Icon::Next, style.fg(dim(self.snap.can_next))) {
+            self.send(Cmd::Next);
+        }
+
+        let rep_w = 58.0;
+        let rep_r = Rect::new(col.right() - rep_w, cy - pill_h * 0.5, rep_w, pill_h);
+        let rep_style = if self.snap.repeat != RepeatMode::Off {
+            ButtonStyle::filled(accent.with_a(0.24)).fg(accent)
+        } else {
+            ButtonStyle::filled(Color::white(0.06)).fg(if self.snap.can_repeat {
+                palette::TEXT_DIM
+            } else {
+                palette::TEXT_FAINT
+            })
+        };
+        if ui.pill_button(rep_r, self.snap.repeat.label(), Some(Icon::Refresh), rep_style) {
+            self.send(Cmd::CycleRepeat);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +679,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
     }));
 
     let mut session: Option<(Session, [i64; 3])> = None;
+    let mut selected_aumid: Option<String> = None;
     let mut last_key = String::new();
     let mut last_art: Option<ImageData> = None;
     let mut refresh = true;
@@ -349,19 +687,27 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
     loop {
         if refresh {
             refresh = false;
-            // (re)bind to the current session's events
-            let current = mgr.GetCurrentSession().ok();
+            let all = collect_sessions(&mgr);
+            // Prefer selected_aumid if still present in GetSessions(); otherwise fall back to GetCurrentSession().
+            let current = if let Some(ref wanted) = selected_aumid {
+                if let Some((s, _, _)) = all.iter().find(|(_, aumid, _)| aumid == wanted) {
+                    Some(s.clone())
+                } else {
+                    selected_aumid = None;
+                    mgr.GetCurrentSession().ok()
+                }
+            } else {
+                mgr.GetCurrentSession().ok()
+            };
             let same = match (&session, &current) {
                 (Some((a, _)), Some(b)) => a == b,
                 (None, None) => true,
                 _ => false,
             };
             if !same {
-                if let Some((s, t)) = session.take() {
-                    let _ = s.RemoveMediaPropertiesChanged(t[0]);
-                    let _ = s.RemovePlaybackInfoChanged(t[1]);
-                    let _ = s.RemoveTimelinePropertiesChanged(t[2]);
-                }
+                unbind_session(&mut session);
+                last_key.clear();
+                last_art = None;
                 if let Some(s) = current {
                     let t0 = s.MediaPropertiesChanged(&refresh_handler(&tx)).unwrap_or(0);
                     let t1 = s.PlaybackInfoChanged(&refresh_handler(&tx)).unwrap_or(0);
@@ -369,7 +715,8 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                     session = Some((s, [t0, t1, t2]));
                 }
             }
-            let snap = match &session {
+            let sessions: Vec<(String, String)> = all.into_iter().map(|(_, aumid, app)| (aumid, app)).collect();
+            let mut snap = match &session {
                 Some((s, _)) => read_snapshot(s, &mut last_key, &mut last_art),
                 None => {
                     last_key.clear();
@@ -377,27 +724,37 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                     Snapshot::default()
                 }
             };
+            snap.sessions = sessions;
             bus.to_module(ID, snap);
         }
 
         // wait for the next event / command; coalesce bursts of events
         let cmd = match rx.recv() {
             Ok(c) => c,
-            Err(_) => return,
+            Err(_) => {
+                unbind_session(&mut session);
+                return;
+            }
         };
         let mut cmds = vec![cmd];
         loop {
             match rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(c) => cmds.push(c),
                 Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    unbind_session(&mut session);
+                    return;
+                }
             }
         }
         for c in cmds {
             let s = session.as_ref().map(|(s, _)| s);
             match c {
                 Cmd::Refresh => refresh = true,
-                Cmd::Quit => return,
+                Cmd::Quit => {
+                    unbind_session(&mut session);
+                    return;
+                }
                 Cmd::PlayPause => {
                     if let Some(s) = s {
                         let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
@@ -421,9 +778,64 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                     }
                     refresh = true;
                 }
+                Cmd::ToggleShuffle => {
+                    if let Some(s) = s {
+                        let cur = s
+                            .GetPlaybackInfo()
+                            .ok()
+                            .and_then(|info| info.IsShuffleActive().ok())
+                            .and_then(|r| r.Value().ok())
+                            .unwrap_or(false);
+                        let _ = s.TryChangeShuffleActiveAsync(!cur).and_then(|o| o.join());
+                    }
+                    refresh = true;
+                }
+                Cmd::CycleRepeat => {
+                    if let Some(s) = s {
+                        let cur = s
+                            .GetPlaybackInfo()
+                            .ok()
+                            .and_then(|info| info.AutoRepeatMode().ok())
+                            .and_then(|r| r.Value().ok())
+                            .map(RepeatMode::from_win)
+                            .unwrap_or(RepeatMode::Off);
+                        let _ = s.TryChangeAutoRepeatModeAsync(cur.next().to_win()).and_then(|o| o.join());
+                    }
+                    refresh = true;
+                }
+                Cmd::SwitchSession(idx) => {
+                    let list = collect_sessions(&mgr);
+                    if let Some((_, aumid, _)) = list.get(idx) {
+                        selected_aumid = Some(aumid.clone());
+                    }
+                    refresh = true;
+                }
             }
         }
     }
+}
+
+fn unbind_session(session: &mut Option<(Session, [i64; 3])>) {
+    if let Some((s, t)) = session.take() {
+        let _ = s.RemoveMediaPropertiesChanged(t[0]);
+        let _ = s.RemovePlaybackInfoChanged(t[1]);
+        let _ = s.RemoveTimelinePropertiesChanged(t[2]);
+    }
+}
+
+fn collect_sessions(mgr: &Manager) -> Vec<(Session, String, String)> {
+    let mut out = Vec::new();
+    if let Ok(list) = mgr.GetSessions() {
+        let count = list.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(s) = list.GetAt(i) {
+                let aumid = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+                let app = friendly_app(&aumid);
+                out.push((s, aumid, app));
+            }
+        }
+    }
+    out
 }
 
 fn refresh_handler<S, A>(tx: &Sender<Cmd>) -> TypedEventHandler<S, A>
@@ -440,11 +852,12 @@ where
 
 fn read_snapshot(s: &Session, last_key: &mut String, last_art: &mut Option<ImageData>) -> Snapshot {
     let mut snap = Snapshot { active: true, ..Default::default() };
-    snap.app = friendly_app(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default());
+    snap.aumid = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    snap.app = friendly_app(&snap.aumid);
     if let Ok(props) = s.TryGetMediaPropertiesAsync().and_then(|o| o.join()) {
         snap.title = props.Title().map(|h| h.to_string()).unwrap_or_default();
         snap.artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
-        let key = format!("{}\u{1}{}\u{1}{}", snap.app, snap.title, snap.artist);
+        let key = format!("{}\u{1}{}\u{1}{}", snap.aumid, snap.title, snap.artist);
         if key != *last_key || last_art.is_none() {
             *last_art = props.Thumbnail().ok().and_then(|t| load_thumbnail(&t));
             *last_key = key;
@@ -453,10 +866,15 @@ fn read_snapshot(s: &Session, last_key: &mut String, last_art: &mut Option<Image
     }
     if let Ok(info) = s.GetPlaybackInfo() {
         snap.playing = info.PlaybackStatus().map(|st| st == Status::Playing).unwrap_or(false);
+        snap.shuffle = info.IsShuffleActive().and_then(|r| r.Value()).unwrap_or(false);
+        snap.repeat =
+            info.AutoRepeatMode().and_then(|r| r.Value()).map(RepeatMode::from_win).unwrap_or(RepeatMode::Off);
         if let Ok(c) = info.Controls() {
             snap.can_next = c.IsNextEnabled().unwrap_or(false);
             snap.can_prev = c.IsPreviousEnabled().unwrap_or(false);
             snap.can_seek = c.IsPlaybackPositionEnabled().unwrap_or(false);
+            snap.can_shuffle = c.IsShuffleEnabled().unwrap_or(false);
+            snap.can_repeat = c.IsRepeatEnabled().unwrap_or(false);
         }
     }
     if let Ok(tl) = s.GetTimelineProperties() {
@@ -533,5 +951,50 @@ fn friendly_app(aumid: &str) -> String {
                 None => String::new(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_mode_cycles_off_all_one() {
+        assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.next(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+    }
+
+    #[test]
+    fn repeat_mode_winrt_roundtrip_and_labels() {
+        for (mode, win, lbl) in [
+            (RepeatMode::Off, MediaPlaybackAutoRepeatMode::None, "Off"),
+            (RepeatMode::All, MediaPlaybackAutoRepeatMode::List, "All"),
+            (RepeatMode::One, MediaPlaybackAutoRepeatMode::Track, "1"),
+        ] {
+            assert_eq!(mode.to_win(), win);
+            assert_eq!(RepeatMode::from_win(win), mode);
+            assert_eq!(mode.label(), lbl);
+        }
+    }
+
+    #[test]
+    fn friendly_app_parses_known_and_packaged_aumids() {
+        assert_eq!(friendly_app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
+        assert_eq!(friendly_app("Spotify.exe"), "Spotify");
+        assert_eq!(friendly_app("msedge.exe"), "Microsoft Edge");
+        assert_eq!(friendly_app("CHROME.EXE"), "Chrome");
+        assert_eq!(friendly_app("firefox.exe"), "Firefox");
+        assert_eq!(friendly_app("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Media Player");
+        assert_eq!(friendly_app("Microsoft.MediaPlayer_8wekyb3d8bbwe!App"), "Media Player");
+        assert_eq!(friendly_app("vlc.exe"), "VLC");
+        assert_eq!(friendly_app("brave.exe"), "Brave");
+        assert_eq!(friendly_app(""), "");
+    }
+
+    #[test]
+    fn idle_media_has_no_tick() {
+        let m = Media::new();
+        assert!(m.next_tick().is_none());
     }
 }

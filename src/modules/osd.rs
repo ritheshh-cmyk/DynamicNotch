@@ -16,7 +16,7 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
 
 use windows::core::{implement, w, BSTR, PCWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -34,7 +34,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_I4, VT_LPWSTR, VT_UI1, VT_UI4};
 use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, VIRTUAL_KEY, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
@@ -81,6 +81,7 @@ enum Cmd {
 
 pub struct Osd {
     tx: Option<Sender<Cmd>>,
+    brightness_stop: Option<Sender<()>>,
     /// Notch window the volume hotkeys are registered on, while they are.
     keys: Option<SendHwnd>,
     device: String,
@@ -91,10 +92,32 @@ pub struct Osd {
 
 impl Osd {
     pub fn new() -> Self {
-        Self { tx: None, keys: None, device: String::new(), level: 0.0, muted: false, brightness: None }
+        Self {
+            tx: None,
+            brightness_stop: None,
+            keys: None,
+            device: String::new(),
+            level: 0.0,
+            muted: false,
+            brightness: None,
+        }
     }
 
     /// Take the volume keys while a peek can be seen, give them back otherwise.
+    fn sync_brightness(&mut self, cx: &Cx) {
+        if !cx.cfg.osd.brightness {
+            self.brightness_stop = None;
+            return;
+        }
+        if self.brightness_stop.is_some() {
+            return;
+        }
+        let (stop, rx) = channel();
+        self.brightness_stop = Some(stop);
+        let bus = cx.bus.clone();
+        let _ = std::thread::Builder::new().name("osd-brightness".into()).spawn(move || brightness_worker(bus, rx));
+    }
+
     fn sync_keys(&mut self, cx: &Cx, peeks_shown: bool) {
         let c = &cx.cfg.osd;
         STEP.store(c.volume_step, Ordering::Relaxed);
@@ -154,17 +177,12 @@ impl Module for Osd {
         let tx2 = tx.clone();
         let _ = std::thread::Builder::new().name("osd-volume".into()).spawn(move || volume_worker(rx, tx2, bus));
         self.tx = Some(tx);
-        // WMI has no way to cancel a blocking event wait; one watcher serves
-        // the whole process and its messages are dropped while we're stopped.
-        static BRIGHTNESS: Once = Once::new();
-        let bus = cx.bus.clone();
-        BRIGHTNESS.call_once(|| {
-            let _ = std::thread::Builder::new().name("osd-brightness".into()).spawn(move || brightness_worker(bus));
-        });
+        self.sync_brightness(cx);
         self.sync_keys(cx, crate::app::peeks_shown());
     }
 
     fn stop(&mut self) {
+        self.brightness_stop = None;
         if let Some(hwnd) = self.keys {
             self.release_keys(hwnd);
         }
@@ -175,7 +193,10 @@ impl Module for Osd {
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
-            SystemEvent::ConfigReloaded => self.sync_keys(cx, crate::app::peeks_shown()),
+            SystemEvent::ConfigReloaded => {
+                self.sync_brightness(cx);
+                self.sync_keys(cx, crate::app::peeks_shown());
+            }
             SystemEvent::PeeksShown(shown) => self.sync_keys(cx, *shown),
             SystemEvent::Hotkey(id) if self.keys.is_some() => {
                 let cmd = match KEYS.iter().find(|k| k.0 == *id).map(|k| k.1) {
@@ -378,7 +399,7 @@ unsafe fn device_name(dev: &IMMDevice) -> String {
 // Brightness worker
 // ---------------------------------------------------------------------------
 
-fn brightness_worker(bus: Bus) {
+fn brightness_worker(bus: Bus, stop: Receiver<()>) {
     let run = || -> windows::core::Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -404,7 +425,10 @@ fn brightness_worker(bus: Bus) {
             loop {
                 let mut objs: [Option<IWbemClassObject>; 1] = [None];
                 let mut n = 0u32;
-                events.Next(WBEM_INFINITE, &mut objs, &mut n).ok()?;
+                events.Next(2000, &mut objs, &mut n).ok()?;
+                if stop.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) {
+                    return Ok(());
+                }
                 if let Some(b) = objs[0].take().and_then(|o| read_int(&o, w!("Brightness"))) {
                     bus.to_module(ID, OsdMsg::Brightness(b.min(100) as u8));
                 }

@@ -1,11 +1,12 @@
-//! Quick AI prompt (Ctrl+Alt+Space by default) backed by OpenRouter.
+//! Quick AI prompt (Ctrl+Alt+Space by default) supporting OpenRouter,
+//! direct Gemini (`streamGenerateContent`), and keyless local OpenAI-compatible
+//! endpoints (e.g. Ollama), plus one-click Clipboard AI actions.
 //!
-//! The API key is read from OPENROUTER_API_KEY (environment or a
-//! git-ignored `.env` file) — never from config.toml. Responses stream in
-//! over SSE on a background thread.
+//! API keys are read from environment or a git-ignored `.env` file — never
+//! from `config.toml` and never written to logs.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,13 +19,121 @@ use crate::config::AiCfg;
 use crate::gfx::{Icon, TextStyle};
 use crate::sys::{clip, dotenv, http};
 use crate::ui::{ButtonStyle, Ui};
-use crate::util::{palette, Color, Rect, SendHwnd};
+use crate::util::{one_line, palette, truncate_chars, Color, Rect, SendHwnd};
 
 const ID: ModuleId = "ai";
 const INPUT_H: f32 = 40.0;
+const ACTIONS_H: f32 = 26.0;
 const FOOTER_H: f32 = 22.0;
-const MAX_RESPONSE_H: f32 = 250.0;
-const KEY_VAR: &str = "OPENROUTER_API_KEY";
+const MAX_RESPONSE_H: f32 = 240.0;
+
+static AI_REQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static AI_EST_TOKENS: AtomicU64 = AtomicU64::new(0);
+static AI_LAST_LATENCY_MS: AtomicU64 = AtomicU64::new(0);
+
+const CLIPBOARD_PRESETS: [(&str, &str); 5] = [
+    ("Summarize", "Summarize"),
+    ("Grammar", "Fix grammar"),
+    ("Explain", "Explain code"),
+    ("Review", "Find bugs & review"),
+    ("Commit", "Write concise git commit msg"),
+];
+
+/// Lock-free live AI usage telemetry: `(requests, est_tokens, last_latency_ms)`.
+pub fn usage_snapshot() -> (u64, u64, u64) {
+    (
+        AI_REQ_COUNT.load(Ordering::Relaxed),
+        AI_EST_TOKENS.load(Ordering::Relaxed),
+        AI_LAST_LATENCY_MS.load(Ordering::Relaxed),
+    )
+}
+
+fn est_tokens(chars: usize) -> u64 {
+    chars.div_ceil(4) as u64
+}
+
+fn record_request_start(prompt_chars: usize) {
+    AI_REQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    AI_EST_TOKENS.fetch_add(est_tokens(prompt_chars), Ordering::Relaxed);
+}
+
+fn record_stream_delta(stream_chars: &mut usize, delta: &str) {
+    let prev = est_tokens(*stream_chars);
+    *stream_chars += delta.chars().count();
+    let next = est_tokens(*stream_chars);
+    if next > prev {
+        AI_EST_TOKENS.fetch_add(next - prev, Ordering::Relaxed);
+    }
+}
+
+fn record_completion(asked_at: Instant) {
+    AI_LAST_LATENCY_MS.store(asked_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
+fn preset_prefix(cmd: &str) -> Option<&'static str> {
+    match cmd.trim().to_ascii_lowercase().as_str() {
+        "summarize" => Some("Summarize"),
+        "grammar" | "fix grammar" => Some("Fix grammar"),
+        "explain" | "explain code" => Some("Explain code"),
+        "review" | "find bugs & review" => Some("Find bugs & review"),
+        "commit" | "write concise git commit msg" => Some("Write concise git commit msg"),
+        _ => None,
+    }
+}
+
+fn next_provider(current: &str) -> &'static str {
+    match current.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => "gemini",
+        "gemini" | "google" => "local",
+        "local" | "ollama" | "lmstudio" => "openrouter",
+        _ => "openrouter",
+    }
+}
+
+fn format_telemetry(reqs: u64, toks: u64, latency_ms: u64) -> String {
+    format!(" · {reqs} req · ~{toks} tok · {latency_ms}ms")
+}
+
+fn format_note_line(assistant: &str) -> String {
+    truncate_chars(&one_line(assistant), 140)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderKind {
+    OpenRouter,
+    Gemini,
+    Local,
+    OpenAi,
+}
+
+fn detect_provider(cfg: &AiCfg) -> ProviderKind {
+    let p = cfg.provider.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "local" | "ollama" | "lmstudio" => ProviderKind::Local,
+        "gemini" | "google" => ProviderKind::Gemini,
+        "openai" => ProviderKind::OpenAi,
+        _ => {
+            if cfg.endpoint.contains("streamGenerateContent") || cfg.endpoint.contains("generateContent") {
+                ProviderKind::Gemini
+            } else {
+                ProviderKind::OpenRouter
+            }
+        }
+    }
+}
+
+fn key_var_name(cfg: &AiCfg, kind: ProviderKind) -> Option<&str> {
+    let custom = cfg.api_key_env.trim();
+    if !custom.is_empty() {
+        return Some(custom);
+    }
+    match kind {
+        ProviderKind::Local => None,
+        ProviderKind::Gemini => Some("GEMINI_API_KEY"),
+        ProviderKind::OpenAi => Some("OPENAI_API_KEY"),
+        ProviderKind::OpenRouter => Some("OPENROUTER_API_KEY"),
+    }
+}
 
 enum AiMsg {
     Delta(u64, String),
@@ -57,6 +166,7 @@ pub struct Ai {
     first_token_at: Option<Instant>,
     /// Answer finished or stopped (action buttons fade in).
     done_at: Option<Instant>,
+    stream_chars: usize,
     expanded: bool,
     last_draw: Option<Instant>,
     last_key: Instant,
@@ -83,6 +193,7 @@ impl Ai {
             asked_at: Instant::now(),
             first_token_at: None,
             done_at: None,
+            stream_chars: 0,
             expanded: false,
             last_draw: None,
             last_key: Instant::now(),
@@ -133,14 +244,38 @@ impl Ai {
         self.scroll = 0.0;
     }
 
+    fn run_clipboard_action(&mut self, prefix: &str) {
+        let Some(clip_txt) = clip::get_text(self.hwnd.hwnd()) else {
+            self.error = Some("Clipboard has no text to process".into());
+            return;
+        };
+        let trimmed = clip_txt.trim();
+        if trimmed.is_empty() {
+            self.error = Some("Clipboard has no text to process".into());
+            return;
+        }
+        let full = format!("{prefix}: {trimmed}");
+        self.input = full.chars().take(4000).collect();
+        self.caret = self.input.len();
+        self.select_all = false;
+        self.submit();
+    }
+
     fn submit(&mut self) {
         let prompt = self.input_text().trim().to_string();
         if prompt.is_empty() || self.streaming {
             return;
         }
-        let Some(key) = dotenv::get(KEY_VAR) else {
-            self.error = Some(format!("No API key — add {KEY_VAR}=… to a .env file (see .env.example)"));
-            return;
+        let kind = detect_provider(&self.cfg);
+        let key = match key_var_name(&self.cfg, kind) {
+            Some(var) => match dotenv::get(var) {
+                Some(k) if !k.trim().is_empty() => Some(k),
+                _ => {
+                    self.error = Some(format!("No API key — add {var}=… to a .env file (see .env.example)"));
+                    return;
+                }
+            },
+            None => None,
         };
         let Some(bus) = self.bus.clone() else { return };
         if let Some(t) = self.current.take() {
@@ -157,29 +292,45 @@ impl Ai {
         self.asked_at = Instant::now();
         self.first_token_at = None;
         self.done_at = None;
+        self.stream_chars = 0;
+        record_request_start(prompt.chars().count());
 
-        let mut messages = vec![json!({ "role": "system", "content": self.cfg.system_prompt })];
-        // keep the conversation short: last 6 turns
-        for t in self.history.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-            messages.push(json!({ "role": "user", "content": t.user }));
-            messages.push(json!({ "role": "assistant", "content": t.assistant }));
-        }
-        messages.push(json!({ "role": "user", "content": prompt }));
+        let body = if kind == ProviderKind::Gemini {
+            let mut contents = Vec::new();
+            for t in self.history.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                contents.push(json!({ "role": "user", "parts": [{ "text": t.user }] }));
+                contents.push(json!({ "role": "model", "parts": [{ "text": t.assistant }] }));
+            }
+            contents.push(json!({ "role": "user", "parts": [{ "text": prompt }] }));
+            json!({
+                "system_instruction": { "parts": [{ "text": self.cfg.system_prompt }] },
+                "contents": contents,
+                "generationConfig": { "maxOutputTokens": self.cfg.max_tokens },
+            })
+        } else {
+            let mut messages = vec![json!({ "role": "system", "content": self.cfg.system_prompt })];
+            for t in self.history.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                messages.push(json!({ "role": "user", "content": t.user }));
+                messages.push(json!({ "role": "assistant", "content": t.assistant }));
+            }
+            messages.push(json!({ "role": "user", "content": prompt }));
+            json!({
+                "model": self.cfg.model,
+                "messages": messages,
+                "stream": true,
+                "max_tokens": self.cfg.max_tokens,
+            })
+        };
+
         self.current = Some(Turn { user: prompt, assistant: String::new() });
 
-        let body = json!({
-            "model": self.cfg.model,
-            "messages": messages,
-            "stream": true,
-            "max_tokens": self.cfg.max_tokens,
-        });
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         let gen = self.gen;
         let endpoint = self.cfg.endpoint.clone();
         let _ = std::thread::Builder::new()
             .name("ai-request".into())
-            .spawn(move || request(endpoint, key, body, gen, cancel, bus));
+            .spawn(move || request(kind, endpoint, key, body, gen, cancel, bus));
     }
 
     fn response_text(&self) -> Option<&Turn> {
@@ -187,26 +338,63 @@ impl Ai {
     }
 }
 
-fn request(endpoint: String, key: String, body: Value, gen: u64, cancel: Arc<AtomicBool>, bus: Bus) {
-    let headers = [
-        ("Authorization", format!("Bearer {key}")),
-        ("Content-Type", "application/json".to_string()),
-        ("Accept", "text/event-stream".to_string()),
-        ("HTTP-Referer", "https://github.com/eigenes/DynamicNotch".to_string()),
-        ("X-Title", "Dynamic Notch".to_string()),
-    ];
+fn extract_token(v: &Value) -> Option<String> {
+    if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+        return Some(t.to_string());
+    }
+    if let Some(t) = v.pointer("/choices/0/message/content").and_then(Value::as_str) {
+        return Some(t.to_string());
+    }
+    if let Some(t) = v.pointer("/candidates/0/content/parts/0/text").and_then(Value::as_str) {
+        return Some(t.to_string());
+    }
+    None
+}
+
+fn request(
+    kind: ProviderKind,
+    endpoint: String,
+    key: Option<String>,
+    body: Value,
+    gen: u64,
+    cancel: Arc<AtomicBool>,
+    bus: Bus,
+) {
+    let mut headers: Vec<(&str, String)> =
+        vec![("Content-Type", "application/json".to_string()), ("Accept", "text/event-stream".to_string())];
+    match kind {
+        ProviderKind::Gemini => {
+            if let Some(k) = &key {
+                headers.push(("x-goog-api-key", k.clone()));
+            }
+        }
+        ProviderKind::Local => {
+            if let Some(k) = &key {
+                if !k.trim().is_empty() {
+                    headers.push(("Authorization", format!("Bearer {k}")));
+                }
+            }
+        }
+        ProviderKind::OpenRouter | ProviderKind::OpenAi => {
+            if let Some(k) = &key {
+                headers.push(("Authorization", format!("Bearer {k}")));
+            }
+            headers.push(("HTTP-Referer", "https://github.com/eigenes/DynamicNotch".to_string()));
+            headers.push(("X-Title", "Dynamic Notch".to_string()));
+        }
+    }
+
     let payload = body.to_string().into_bytes();
     let mut parser = http::SseParser::default();
     let mut raw = Vec::new();
-    let mut finished = false;
+    let mut got_token = false;
     let mut stream_error: Option<String> = None;
     let res = http::post_stream(&endpoint, &headers, &payload, &cancel, |chunk| {
-        if raw.len() < 16 * 1024 {
+        if raw.len() < 32 * 1024 {
             raw.extend_from_slice(chunk);
         }
         parser.push(chunk, |data| {
             if data == "[DONE]" {
-                finished = true;
                 return;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { return };
@@ -214,9 +402,10 @@ fn request(endpoint: String, key: String, body: Value, gen: u64, cancel: Arc<Ato
                 stream_error = Some(e.get("message").and_then(Value::as_str).unwrap_or("stream error").to_string());
                 return;
             }
-            if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+            if let Some(t) = extract_token(&v) {
                 if !t.is_empty() {
-                    bus.to_module(ID, AiMsg::Delta(gen, t.to_string()));
+                    got_token = true;
+                    bus.to_module(ID, AiMsg::Delta(gen, t));
                 }
             }
         });
@@ -227,7 +416,16 @@ fn request(endpoint: String, key: String, body: Value, gen: u64, cancel: Arc<Ato
     }
     match res {
         Ok(200) if stream_error.is_none() => {
-            let _ = finished;
+            // Fallback for non-SSE JSON replies (e.g. Gemini generateContent)
+            if !got_token {
+                if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                    if let Some(t) = extract_token(&v) {
+                        if !t.is_empty() {
+                            bus.to_module(ID, AiMsg::Delta(gen, t));
+                        }
+                    }
+                }
+            }
             bus.to_module(ID, AiMsg::Done(gen));
         }
         Ok(status) => {
@@ -238,8 +436,8 @@ fn request(endpoint: String, key: String, body: Value, gen: u64, cancel: Arc<Ato
                     .unwrap_or_else(|| format!("HTTP {status}"))
             });
             let hint = match status {
-                401 => " (check OPENROUTER_API_KEY)",
-                402 => " (out of OpenRouter credits)",
+                401 => " (check API key in .env)",
+                402 => " (out of credits)",
                 429 => " (rate limited, try again shortly)",
                 _ => "",
             };
@@ -274,6 +472,7 @@ impl Module for Ai {
         let Ok(m) = msg.downcast::<AiMsg>() else { return };
         match *m {
             AiMsg::Delta(g, t) if g == self.gen => {
+                record_stream_delta(&mut self.stream_chars, &t);
                 if let Some(cur) = self.current.as_mut() {
                     cur.assistant.push_str(&t);
                 }
@@ -283,13 +482,13 @@ impl Module for Ai {
                 self.streaming = false;
                 self.cancel = None;
                 self.done_at = Some(cx.now);
+                record_completion(self.asked_at);
             }
             AiMsg::Error(g, e) if g == self.gen => {
                 self.streaming = false;
                 self.cancel = None;
                 self.error = Some(e);
                 if self.current.as_ref().is_some_and(|c| c.assistant.is_empty()) {
-                    // restore the prompt so it can be retried
                     if let Some(c) = self.current.take() {
                         self.input = c.user.chars().collect();
                         self.caret = self.input.len();
@@ -303,14 +502,19 @@ impl Module for Ai {
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
-            SystemEvent::Expanded(e) => self.expanded = *e,
+            SystemEvent::Page(page) => self.expanded = *page == Some(ID),
             SystemEvent::ConfigReloaded => self.cfg = cx.cfg.ai.clone(),
             SystemEvent::Command { verb, args } if verb == "ask" => {
                 if !args.is_empty() {
-                    self.input = args.join(" ").chars().collect();
-                    self.caret = self.input.len();
-                    self.select_all = false;
-                    self.submit();
+                    let joined = args.join(" ");
+                    if let Some(prefix) = preset_prefix(&joined) {
+                        self.run_clipboard_action(prefix);
+                    } else {
+                        self.input = joined.chars().collect();
+                        self.caret = self.input.len();
+                        self.select_all = false;
+                        self.submit();
+                    }
                 }
                 cx.fx.open_page = Some(ID);
                 cx.fx.layout_changed = true;
@@ -320,8 +524,6 @@ impl Module for Ai {
     }
 
     fn next_tick(&self) -> Option<Instant> {
-        // caret blink while the page is on screen; the loader and fades
-        // request their own frames from draw_page while they run
         let visible = self.expanded && self.last_draw.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
         (visible && !self.streaming).then(|| Instant::now() + Duration::from_millis(530))
     }
@@ -344,7 +546,7 @@ impl Module for Ai {
         } else {
             34.0
         };
-        INPUT_H + 10.0 + body + FOOTER_H
+        INPUT_H + 6.0 + ACTIONS_H + 8.0 + body + FOOTER_H
     }
 
     fn on_key(&mut self, key: Key, cx: &mut Cx) {
@@ -419,8 +621,8 @@ impl Module for Ai {
     }
 
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
-        self.last_draw = Some(Instant::now());
-        let focused = ui.input.mouse.is_some() || self.last_key.elapsed() < Duration::from_secs(30);
+        let focused = ui.keyboard;
+        self.last_draw = focused.then_some(ui.now);
 
         // --- input field ---------------------------------------------------
         let field = Rect::new(r.x, r.y, r.w, INPUT_H);
@@ -442,7 +644,6 @@ impl Module for Ai {
             let hint = if self.streaming { "Answering…" } else { "Ask anything…" };
             ui.p.text(hint, text_r, &st.color(palette::TEXT_FAINT));
         }
-        // horizontal scroll so the caret stays visible
         let before: String = self.input[..self.caret].iter().collect();
         let (caret_x, _) = ui.p.measure(&before, &st);
         let shift = (caret_x - text_r.w + 4.0).max(0.0);
@@ -477,8 +678,26 @@ impl Module for Ai {
             }
         }
 
+        // --- one-click clipboard action pills ------------------------------
+        let actions_y = field.bottom() + 6.0;
+        let gap = 6.0;
+        let count = CLIPBOARD_PRESETS.len() as f32;
+        let pw = ((r.w - gap * (count - 1.0)) / count).max(40.0);
+        for (i, (label, prefix)) in CLIPBOARD_PRESETS.iter().enumerate() {
+            let pr = Rect::new(r.x + i as f32 * (pw + gap), actions_y, pw, ACTIONS_H - 2.0);
+            if ui.pill_button(
+                pr,
+                label,
+                Some(Icon::Clipboard),
+                ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM),
+            ) {
+                self.run_clipboard_action(prefix);
+                ui.fx.layout_changed = true;
+            }
+        }
+
         // --- response ------------------------------------------------------
-        let body_top = field.bottom() + 10.0;
+        let body_top = actions_y + ACTIONS_H + 6.0;
         let footer = Rect::new(r.x, r.bottom() - FOOTER_H, r.w, FOOTER_H);
         let area = Rect::new(r.x, body_top, r.w, (footer.y - body_top - 4.0).max(0.0));
         if let Some(err) = self.error.clone() {
@@ -486,7 +705,6 @@ impl Module for Ai {
             self.text_h = ui.p.measure_wrapped(&err, &es, area.w - 8.0);
             ui.p.text(&err, Rect::new(area.x + 4.0, area.y + 4.0, area.w - 8.0, area.h), &es);
         } else if let Some(turn) = self.response_text().cloned() {
-            // a freshly asked question fades up into place
             let reveal = ease_out(ui.now.saturating_duration_since(self.asked_at).as_secs_f32() / 0.32);
             let alpha = ui.p.alpha;
             ui.p.alpha = alpha * reveal;
@@ -518,7 +736,6 @@ impl Module for Ai {
                 ui.p.push_clip(resp_area);
                 if let Some(l) = &layout {
                     ui.p.draw_layout(l, resp_area.x, ty, rs.color);
-                    // streaming caret: a thin bar after the last token that fades in
                     if let (true, Some(t0)) = (self.streaming, self.first_token_at) {
                         let k = ease_out(ui.now.saturating_duration_since(t0).as_secs_f32() / 0.15);
                         let (cx, ly, lh) = l.caret(turn.assistant.encode_utf16().count() as u32);
@@ -532,7 +749,6 @@ impl Module for Ai {
                 }
                 ui.p.pop_clip();
                 if max_scroll > 0.0 {
-                    // scroll indicator
                     let th = (resp_area.h * resp_area.h / h).max(16.0);
                     let ty = resp_area.y + (resp_area.h - th) * (self.scroll / max_scroll);
                     ui.p.fill_rounded(Rect::new(resp_area.right() + 1.0, ty, 3.0, th), 1.5, Color::white(0.25));
@@ -544,23 +760,61 @@ impl Module for Ai {
             }
         } else {
             self.text_h = 0.0;
-            let hint = if dotenv::get(KEY_VAR).is_some() {
-                "Enter to send · Esc to close · Ctrl+V to paste"
+            let kind = detect_provider(&self.cfg);
+            let key_ready = key_var_name(&self.cfg, kind).is_none_or(|v| dotenv::get(v).is_some());
+            let hint = if key_ready {
+                "Enter to send · Esc to close · Click a Clipboard pill above"
             } else {
-                "Add OPENROUTER_API_KEY to a .env file to enable AI"
+                "Add API key to a .env file to enable AI"
             };
             ui.p.text(hint, Rect::new(area.x + 4.0, area.y, area.w, 22.0), &TextStyle::new(12.0, palette::TEXT_FAINT));
         }
 
         // --- footer ----------------------------------------------------------
-        ui.p.text(
-            &self.cfg.model,
-            Rect::new(footer.x + 4.0, footer.y, footer.w * 0.6, footer.h),
-            &TextStyle::new(11.0, palette::TEXT_FAINT),
-        );
         let has_chat = !self.history.is_empty() || self.current.is_some();
+        let completed_turn = self.response_text().filter(|t| !t.assistant.is_empty() && !self.streaming).cloned();
+        let nb_w = 88.0;
+        let cb_w = footer.h;
+        let notes_w = 78.0;
+        let right_edge = if !has_chat {
+            footer.right()
+        } else if completed_turn.is_some() {
+            footer.right() - nb_w - 6.0 - cb_w - 6.0 - notes_w - 8.0
+        } else {
+            footer.right() - nb_w - 8.0
+        };
+
+        let left_avail = (right_edge - footer.x).max(48.0);
+        let short_model = self.cfg.model.rsplit('/').next().unwrap_or(&self.cfg.model);
+        let prov_label = format!("{} · {}", truncate_chars(short_model, 12), self.cfg.provider);
+        let pill_ts = TextStyle::new((footer.h * 0.42).clamp(10.0, 15.0), palette::TEXT_DIM).medium();
+        let (label_w, _) = ui.p.measure(&prov_label, &pill_ts);
+        let pill_w = (label_w + 16.0).min(left_avail);
+        let prov_rect = Rect::new(footer.x, footer.y, pill_w, footer.h);
+        ui.p.push_clip(prov_rect);
+        if ui.pill_button(prov_rect, &prov_label, None, ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM)) {
+            let next = next_provider(&self.cfg.provider);
+            self.cfg.provider = next.to_string();
+            ui.fx.save_config.push(("ai".into(), "provider".into(), format!("\"{next}\"")));
+            ui.fx.layout_changed = true;
+        }
+        ui.p.pop_clip();
+
+        let (reqs, toks, latency_ms) = usage_snapshot();
+        if reqs > 0 {
+            let badge_x = prov_rect.right() + 4.0;
+            let badge_w = (right_edge - badge_x).max(0.0);
+            if badge_w > 12.0 {
+                let badge = format_telemetry(reqs, toks, latency_ms);
+                let badge_r = Rect::new(badge_x, footer.y, badge_w, footer.h);
+                ui.p.push_clip(badge_r);
+                ui.p.text(&badge, badge_r, &TextStyle::new(10.5, palette::TEXT_FAINT).mono());
+                ui.p.pop_clip();
+            }
+        }
+
         if has_chat {
-            let nb = Rect::new(footer.right() - 92.0, footer.y, 92.0, footer.h);
+            let nb = Rect::new(footer.right() - nb_w, footer.y, nb_w, footer.h);
             if ui.pill_button(
                 nb,
                 "New chat",
@@ -570,32 +824,36 @@ impl Module for Ai {
                 self.new_chat();
                 ui.fx.layout_changed = true;
             }
-            if let Some(t) = self.response_text() {
-                if !t.assistant.is_empty() && !self.streaming {
-                    let cb = Rect::new(nb.x - 30.0, footer.y, footer.h, footer.h);
-                    let text = t.assistant.clone();
-                    // actions fade in once the answer is complete
-                    let k =
-                        self.done_at.map_or(1.0, |d| ease_out(ui.now.saturating_duration_since(d).as_secs_f32() / 0.4));
-                    let alpha = ui.p.alpha;
-                    ui.p.alpha = alpha * k;
-                    if ui.icon_button(cb, Icon::Copy, ButtonStyle::default().scale(0.62).fg(palette::TEXT_DIM)) {
-                        clip::set_text(self.hwnd.hwnd(), &text);
+            if let Some(t) = completed_turn {
+                let cb = Rect::new(nb.x - 6.0 - cb_w, footer.y, cb_w, footer.h);
+                let notes_b = Rect::new(cb.x - 6.0 - notes_w, footer.y, notes_w, footer.h);
+                let k = self.done_at.map_or(1.0, |d| ease_out(ui.now.saturating_duration_since(d).as_secs_f32() / 0.4));
+                let alpha = ui.p.alpha;
+                ui.p.alpha = alpha * k;
+                if ui.icon_button(cb, Icon::Copy, ButtonStyle::default().scale(0.62).fg(palette::TEXT_DIM)) {
+                    clip::set_text(self.hwnd.hwnd(), &t.assistant);
+                }
+                if ui.pill_button(
+                    notes_b,
+                    "To Notes",
+                    Some(Icon::File),
+                    ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM),
+                ) {
+                    let note_line = format_note_line(&t.assistant);
+                    if !note_line.is_empty() {
+                        ui.fx.commands.push(("notes".into(), vec!["add".into(), note_line]));
                     }
-                    ui.p.alpha = alpha;
-                    if k < 1.0 {
-                        ui.animate();
-                    }
+                }
+                ui.p.alpha = alpha;
+                if k < 1.0 {
+                    ui.animate();
                 }
             }
         }
     }
 }
 
-/// Shown until the first token arrives: a 3×3 pixel grid whose cells pulse
-/// in a staggered sweep, a shimmering label and the elapsed time.
 fn draw_loader(ui: &mut Ui, r: Rect, t: f32, color: Color) {
-    // per-cell start offsets (row-major); the lit cells sweep left → right
     const DELAYS: [f32; 9] = [0.09, 0.18, 0.27, 0.0, 0.09, 0.18, 0.09, 0.18, 0.27];
     const PERIOD: f32 = 0.65;
     const PX: f32 = 4.0;
@@ -612,7 +870,6 @@ fn draw_loader(ui: &mut Ui, r: Rect, t: f32, color: Color) {
     let st = TextStyle::new(13.0, palette::TEXT_FAINT).medium();
     let (lw, _) = ui.p.measure(label, &st);
     let lx = r.x + grid + 10.0;
-    // the highlight travels from half a label-width before to half after, every 1.4 s
     let sweep = (t / 1.4).fract();
     ui.p.text_shimmer(
         label,
@@ -624,4 +881,65 @@ fn draw_loader(ui: &mut Ui, r: Rect, t: f32, color: Color) {
     );
     let elapsed = TextStyle::new(12.0, palette::TEXT_FAINT).mono();
     ui.p.text(&format!("{t:.1}s"), Rect::new(lx + lw + 10.0, r.y, 60.0, r.h), &elapsed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_detection_and_token_extract() {
+        let mut cfg = AiCfg::default();
+        assert_eq!(detect_provider(&cfg), ProviderKind::OpenRouter);
+        cfg.provider = "local".into();
+        assert_eq!(detect_provider(&cfg), ProviderKind::Local);
+        assert!(key_var_name(&cfg, ProviderKind::Local).is_none());
+        cfg.provider = "gemini".into();
+        assert_eq!(detect_provider(&cfg), ProviderKind::Gemini);
+        assert_eq!(key_var_name(&cfg, ProviderKind::Gemini), Some("GEMINI_API_KEY"));
+
+        let gem_val = json!({"candidates": [{"content": {"parts": [{"text": "hello gemini"}]}}]});
+        assert_eq!(extract_token(&gem_val).as_deref(), Some("hello gemini"));
+    }
+
+    #[test]
+    fn preset_mapping_and_provider_cycle() {
+        assert_eq!(CLIPBOARD_PRESETS.len(), 5);
+        assert_eq!(preset_prefix("summarize"), Some("Summarize"));
+        assert_eq!(preset_prefix("grammar"), Some("Fix grammar"));
+        assert_eq!(preset_prefix("Fix Grammar"), Some("Fix grammar"));
+        assert_eq!(preset_prefix("explain"), Some("Explain code"));
+        assert_eq!(preset_prefix("review"), Some("Find bugs & review"));
+        assert_eq!(preset_prefix("commit"), Some("Write concise git commit msg"));
+        assert_eq!(preset_prefix("explain quantum gravity"), None);
+
+        assert_eq!(next_provider("openrouter"), "gemini");
+        assert_eq!(next_provider("gemini"), "local");
+        assert_eq!(next_provider("local"), "openrouter");
+        assert_eq!(next_provider("unknown"), "openrouter");
+    }
+
+    #[test]
+    fn usage_snapshot_and_formatting_consistency() {
+        let (r0, t0, _) = usage_snapshot();
+        record_request_start(9); // ceil(9 / 4) = 3 tokens
+        let mut stream_chars = 0usize;
+        record_stream_delta(&mut stream_chars, "hi"); // 2 chars -> 1 tok
+        record_stream_delta(&mut stream_chars, "!"); // 3 chars -> still 1 tok
+        record_stream_delta(&mut stream_chars, "!!"); // 5 chars -> 2 tok (+1)
+        record_completion(Instant::now() - Duration::from_millis(42));
+
+        let (r1, t1, l1) = usage_snapshot();
+        assert_eq!(r1, r0 + 1);
+        assert_eq!(t1, t0 + 3 + 2);
+        assert!(l1 >= 42);
+        assert_eq!(format_telemetry(3, 420, 640), " · 3 req · ~420 tok · 640ms");
+
+        let note = format_note_line("first line\n\nsecond   line");
+        assert_eq!(note, "first line second line");
+        let long = "a".repeat(200);
+        let truncated = format_note_line(&long);
+        assert_eq!(truncated.chars().count(), 141); // 140 chars + ellipsis
+        assert!(truncated.ends_with('…'));
+    }
 }

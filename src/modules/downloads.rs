@@ -57,12 +57,12 @@ pub struct Downloads {
     browser: Vec<Active>,
     external: HashMap<String, Active>,
     recent: Vec<Done>,
-    running: bool,
+    quit: Option<std::sync::Arc<super::WatchStop>>,
 }
 
 impl Downloads {
     pub fn new() -> Self {
-        Self { browser: Vec::new(), external: HashMap::new(), recent: Vec::new(), running: false }
+        Self { browser: Vec::new(), external: HashMap::new(), recent: Vec::new(), quit: None }
     }
 
     fn all(&self) -> Vec<Active> {
@@ -108,17 +108,22 @@ impl Module for Downloads {
     }
 
     fn start(&mut self, cx: &mut Cx) {
-        if self.running {
-            return;
-        }
-        self.running = true;
+        let Some(quit) = super::WatchStop::new() else { return };
+        self.quit = Some(quit.clone());
         let mut folders: Vec<PathBuf> = cx.cfg.downloads.folders.iter().map(PathBuf::from).collect();
         if let Some(d) = downloads_folder() {
             folders.insert(0, d);
         }
         folders.dedup();
         let bus = cx.bus.clone();
-        let _ = std::thread::Builder::new().name("downloads".into()).spawn(move || worker(folders, bus));
+        let _ = std::thread::Builder::new().name("downloads".into()).spawn(move || worker(folders, bus, quit));
+    }
+
+    fn stop(&mut self) {
+        if let Some(quit) = self.quit.take() {
+            quit.signal();
+        }
+        self.browser.clear();
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -332,7 +337,10 @@ impl Watch {
                 None,
             )
             .ok()?;
-            let event = CreateEventW(None, false, false, None).ok()?;
+            let Ok(event) = CreateEventW(None, true, false, None) else {
+                let _ = CloseHandle(handle);
+                return None;
+            };
             let mut s = Self {
                 dir: dir.to_path_buf(),
                 handle,
@@ -388,13 +396,16 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         unsafe {
+            // The kernel may still own the buffer and OVERLAPPED.
+            let _ = windows::Win32::System::IO::CancelIoEx(self.handle, Some(&*self.ov));
+            let _ = GetOverlappedResult(self.handle, &*self.ov, &mut 0, true);
             let _ = CloseHandle(self.handle);
             let _ = CloseHandle(self.event);
         }
     }
 }
 
-fn worker(folders: Vec<PathBuf>, bus: Bus) {
+fn worker(folders: Vec<PathBuf>, bus: Bus, quit: std::sync::Arc<super::WatchStop>) {
     let mut watches: Vec<Watch> = folders.iter().filter_map(|d| Watch::open(d)).collect();
     if watches.is_empty() {
         crate::log!("downloads: no folder could be watched");
@@ -404,12 +415,15 @@ fn worker(folders: Vec<PathBuf>, bus: Bus) {
     let mut pending_old: Option<PathBuf> = None;
     let mut last_sent = 0usize;
     loop {
-        let events: Vec<HANDLE> = watches.iter().map(|w| w.event).collect();
+        let events: Vec<HANDLE> = std::iter::once(quit.handle()).chain(watches.iter().map(|w| w.event)).collect();
         let timeout = if tracks.is_empty() { INFINITE } else { 700 };
         let r = unsafe { WaitForMultipleObjects(&events, false, timeout) };
         let mut changed = false;
         if r != WAIT_TIMEOUT {
-            let i = (r.0 - WAIT_OBJECT_0.0) as usize;
+            if r == WAIT_OBJECT_0 || r.0 as usize >= events.len() {
+                return;
+            }
+            let i = (r.0 - WAIT_OBJECT_0.0 - 1) as usize;
             if let Some(w) = watches.get_mut(i) {
                 for (action, name) in w.records() {
                     let path = w.dir.join(&name);
