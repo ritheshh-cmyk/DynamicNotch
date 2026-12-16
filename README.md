@@ -7,13 +7,12 @@
 A small black island at the top of your screen for music, timers, downloads, dictation and AI.
 It grows when something happens and gets out of the way when nothing does.
 
-[![CI](https://github.com/eigenes/DynamicNotch/actions/workflows/ci.yml/badge.svg)](https://github.com/eigenes/DynamicNotch/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/eigenes/DynamicNotch?label=release)](https://github.com/eigenes/DynamicNotch/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/eigenes/DynamicNotch/total)](https://github.com/eigenes/DynamicNotch/releases)
+[![CI](https://github.com/ritheshh-cmyk/DynamicNotch/actions/workflows/ci.yml/badge.svg)](https://github.com/ritheshh-cmyk/DynamicNotch/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/ritheshh-cmyk/DynamicNotch?label=release)](https://github.com/ritheshh-cmyk/DynamicNotch/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Windows 10 | 11, x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20·%20x64%20%7C%20ARM64-0078D4)
 
-[**Download**](https://github.com/eigenes/DynamicNotch/releases/latest) · [Website and live demo](https://eigenes.github.io/DynamicNotch/) · [Changelog](CHANGELOG.md) · [Report a bug](https://github.com/eigenes/DynamicNotch/issues/new/choose)
+[**Download**](https://github.com/ritheshh-cmyk/DynamicNotch/releases) · [Changelog](CHANGELOG.md) · [Report a bug](https://github.com/ritheshh-cmyk/DynamicNotch/issues)
 
 <img src="docs/images/expanded.png" alt="The open notch: now playing, a timer, the last clipboard item and a running download" width="860">
 
@@ -32,13 +31,13 @@ It grows when something happens and gets out of the way when nothing does.
   </tr>
 </table>
 
-<sub>Screenshots are taken from the interactive demo on the <a href="https://eigenes.github.io/DynamicNotch/">website</a>, which mirrors the app's layout and animations.</sub>
+<sub>Screenshots illustrate the original project's layout. Your settings may differ.</sub>
 
 ## Contents
 
 - [How it works](#how-it-works)
 - [Modules](#modules)
-- [Install](#install)
+- [Quick start](#quick-start-for-windows)
 - [Hotkeys](#hotkeys)
 - [Configuration](#configuration)
 - [AI and dictation keys](#ai-and-dictation-keys)
@@ -89,13 +88,15 @@ Each module is a single Rust file that sleeps until Windows tells it something c
 | **System Stats** | CPU, RAM and GPU load, sampled only while the tile is visible on Home. | `GetSystemTimes`, PDH GPU counters |
 | **Claude Code** | Tells you when Claude finishes or needs you. Click the peek to bring its terminal back. | Stop and Notification hooks |
 
-## Install
+## Quick start for Windows
 
-1. Download the zip for your PC from the [latest release](https://github.com/eigenes/DynamicNotch/releases/latest):
+1. Download the zip for your PC from [Releases](https://github.com/ritheshh-cmyk/DynamicNotch/releases). If no release is available, download the matching artifact from a successful [CI run](https://github.com/ritheshh-cmyk/DynamicNotch/actions/workflows/ci.yml).
    - `windows-x64` for most Intel and AMD PCs
    - `windows-arm64` for Snapdragon and other Windows on ARM PCs
 2. Unzip it anywhere and run `dynamic-notch.exe`. There is no installer and no runtime to install.
-3. Right-click the notch or the tray icon to pick modules and a monitor, and to turn on **Start with Windows**.
+3. Hover over the notch or press **Ctrl+Alt+N** to open it. Use the gear for settings and right-click the tray icon to enable **Start with Windows**.
+
+Core features work immediately without API keys. Ask AI and dictation require optional keys described below.
 
 The exe isn't code-signed yet, so SmartScreen may warn the first time you run it. Choose **More info → Run anyway**.
 
