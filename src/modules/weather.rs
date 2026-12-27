@@ -51,6 +51,7 @@ enum WeatherMsg {
 pub struct Weather {
     cfg: WeatherCfg,
     reading: Option<WeatherReading>,
+    visible: bool,
     last_fetch: Option<Instant>,
     gen: u64,
     cancel: Option<Arc<AtomicBool>>,
@@ -59,7 +60,15 @@ pub struct Weather {
 
 impl Weather {
     pub fn new() -> Self {
-        Self { cfg: WeatherCfg::default(), reading: None, last_fetch: None, gen: 0, cancel: None, bus: None }
+        Self {
+            visible: false,
+            cfg: WeatherCfg::default(),
+            reading: None,
+            last_fetch: None,
+            gen: 0,
+            cancel: None,
+            bus: None,
+        }
     }
 
     fn cancel_inflight(&mut self) {
@@ -154,7 +163,7 @@ impl Module for Weather {
     fn start(&mut self, cx: &mut Cx) {
         self.bus = Some(cx.bus.clone());
         self.cfg = cx.cfg.weather.clone();
-        self.trigger_fetch();
+        self.last_fetch = None;
     }
 
     fn stop(&mut self) {
@@ -179,6 +188,12 @@ impl Module for Weather {
     }
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
+        if let SystemEvent::Page(page) = ev {
+            self.visible = page.is_some();
+            if self.visible && self.last_fetch.is_none() {
+                self.trigger_fetch();
+            }
+        }
         if let SystemEvent::ConfigReloaded = ev {
             let next = cx.cfg.weather.clone();
             let changed = next.endpoint != self.cfg.endpoint
@@ -187,13 +202,19 @@ impl Module for Weather {
                 || next.units != self.cfg.units
                 || next.refresh_mins != self.cfg.refresh_mins;
             self.cfg = next;
-            if changed || self.reading.is_none() {
-                self.trigger_fetch();
+            if changed {
+                self.last_fetch = None;
+                if self.visible {
+                    self.trigger_fetch();
+                }
             }
         }
     }
 
     fn next_tick(&self) -> Option<Instant> {
+        if !self.visible {
+            return None;
+        }
         let last = self.last_fetch?;
         let mins = self.cfg.refresh_mins.clamp(1, 360) as u64;
         Some(last + Duration::from_secs(mins * 60))

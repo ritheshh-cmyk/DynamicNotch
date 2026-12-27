@@ -44,6 +44,20 @@ pub struct General {
     /// Horizontal offset in DIPs by one-based Windows monitor number.
     pub monitor_offsets: std::collections::BTreeMap<String, f32>,
     pub lightweight: bool,
+    pub border: bool,
+    pub shape: String,
+    pub auto_theme: bool,
+    pub wallpaper: bool,
+    pub gradient: String,
+    pub quiet_hours: bool,
+    pub presentation: bool,
+    pub layout: String,
+    pub favorites: Vec<String>,
+    pub gestures: bool,
+    pub check_updates: bool,
+    pub install_updates: bool,
+    pub battery_saver: bool,
+    pub ultra_light: bool,
     pub smart_expand: bool,
     pub home_order: Vec<String>,
     pub expand_on_hover: bool,
@@ -76,12 +90,29 @@ impl General {
     }
 }
 
+pub fn essential(id: &str) -> bool {
+    matches!(id, "media" | "timer" | "battery" | "notes" | "tools" | "settings")
+}
 impl Default for General {
     fn default() -> Self {
         Self {
             monitor: "primary".into(),
             monitor_offsets: Default::default(),
             lightweight: false,
+            border: false,
+            shape: "Notch".into(),
+            auto_theme: false,
+            wallpaper: false,
+            gradient: String::new(),
+            quiet_hours: false,
+            presentation: false,
+            layout: "Default".into(),
+            favorites: vec![],
+            gestures: false,
+            check_updates: false,
+            install_updates: false,
+            battery_saver: true,
+            ultra_light: false,
             smart_expand: true,
             home_order: HOME_WIDGETS.iter().map(|&(id, _)| id.to_string()).collect(),
             expand_on_hover: true,
@@ -106,6 +137,8 @@ pub struct Appearance {
     pub expanded_opacity: f32,
     /// Blur what is behind the expanded notch.
     pub blur: bool,
+    /// Select the liquid rim and clearer glass while blur is enabled.
+    pub liquid_glass: bool,
     pub shadow: bool,
     /// 0 = no overshoot, 1 = very bouncy.
     pub bounce: f32,
@@ -132,6 +165,40 @@ pub struct Appearance {
     pub theme: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Solid,
+    Frosted,
+    Liquid,
+}
+
+impl Material {
+    pub const OPTIONS: [(Self, &'static str); 3] =
+        [(Self::Solid, "Solid"), (Self::Frosted, "Frosted"), (Self::Liquid, "Liquid Glass")];
+}
+
+impl Appearance {
+    pub fn material(&self) -> Material {
+        match (self.blur, self.liquid_glass) {
+            (false, _) => Material::Solid,
+            (true, false) => Material::Frosted,
+            (true, true) => Material::Liquid,
+        }
+    }
+
+    pub fn material_changes(&self, next: Material) -> Vec<(String, String, String)> {
+        let mut changes = Vec::new();
+        // Set the finish before enabling blur when switching from Solid.
+        if next != Material::Solid && self.liquid_glass != (next == Material::Liquid) {
+            changes.push(("appearance".into(), "liquid_glass".into(), (next == Material::Liquid).to_string()));
+        }
+        if self.blur != (next != Material::Solid) {
+            changes.push(("appearance".into(), "blur".into(), (next != Material::Solid).to_string()));
+        }
+        changes
+    }
+}
+
 impl Default for Appearance {
     fn default() -> Self {
         Self {
@@ -141,6 +208,7 @@ impl Default for Appearance {
             collapsed_opacity: 1.0,
             expanded_opacity: 0.82,
             blur: true,
+            liquid_glass: false,
             shadow: false,
             bounce: 0.3,
             animation_speed: 1.0,
@@ -161,6 +229,7 @@ impl Default for Appearance {
 pub struct Hotkeys {
     pub toggle: String,
     pub pin: String,
+    pub selection: String,
     pub ai: String,
     pub timer: String,
     pub clipboard: String,
@@ -176,6 +245,7 @@ impl Default for Hotkeys {
         Self {
             toggle: "Ctrl+Alt+N".into(),
             pin: String::new(),
+            selection: String::new(),
             ai: "Ctrl+Alt+Space".into(),
             timer: "Ctrl+Alt+T".into(),
             clipboard: "Ctrl+Alt+V".into(),
@@ -670,6 +740,10 @@ pub fn set_value(section: &str, key: &str, value: &str) {
 
 impl Config {
     pub fn sanitized(mut self) -> Self {
+        if self.general.ultra_light {
+            self.general.lightweight = true;
+        }
+        self.general.favorites.truncate(6);
         self.general.home_order = self.general.widget_order().into_iter().map(String::from).collect();
         let a = &mut self.appearance;
         a.notch_width = a.notch_width.clamp(80.0, 600.0);
@@ -705,6 +779,20 @@ pub const DEFAULT_TEMPLATE: &str = r##"# Dynamic Notch configuration
 
 [general]
 lightweight = false
+ultra_light = false
+battery_saver = true
+check_updates = false
+install_updates = false
+quiet_hours = false
+presentation = false
+gestures = false
+auto_theme = false
+wallpaper = false
+gradient = ""
+border = false
+shape = "Notch"
+layout = "Default"
+favorites = []
 smart_expand = true
 # home_order = ["timer", "downloads", "notes", "controls", "stats"]
 # "primary", "active" (follow the focused window) or a monitor number (1, 2, ...)
@@ -724,6 +812,7 @@ expanded_width = 600
 collapsed_opacity = 1.0
 expanded_opacity = 0.82
 blur = true
+liquid_glass = false
 shadow = false
 # 0 = no overshoot ... 1 = very bouncy
 bounce = 0.3
@@ -904,6 +993,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn surface_works_with_old_configs_and_preserves_themes() {
+        for (prefs, expected) in [
+            ("", Material::Frosted),
+            ("blur = false", Material::Solid),
+            ("liquid_glass = true", Material::Liquid),
+            ("blur = false\nliquid_glass = true", Material::Solid),
+        ] {
+            let c: Config = toml::from_str(&format!("[appearance]\ntheme = 'rose'\n{prefs}")).unwrap();
+            assert_eq!(c.appearance.material(), expected);
+            assert!(c.appearance.material_changes(expected).is_empty());
+            for (next, _) in Material::OPTIONS {
+                let mut doc = toml::Value::try_from(&c).unwrap();
+                for (group, k, value) in c.appearance.material_changes(next) {
+                    doc[&group].as_table_mut().unwrap().insert(k, toml::Value::Boolean(value == "true"));
+                }
+                let config: Config = doc.try_into().unwrap();
+                assert_eq!(config.appearance.material(), next);
+                assert_eq!(config.appearance.theme, "rose");
+            }
+        }
+    }
+
+    #[test]
     fn template_parses_to_defaults() {
         let c: Config = toml::from_str(DEFAULT_TEMPLATE).expect("template must parse");
         let d = Config::default();
@@ -912,6 +1024,7 @@ mod tests {
         assert_eq!(c.appearance.floating, d.appearance.floating);
         assert_eq!(c.appearance.top_offset, d.appearance.top_offset);
         assert_eq!(c.appearance.theme, d.appearance.theme);
+        assert_eq!(c.appearance.material(), Material::Frosted);
         assert_eq!(c.hotkeys.ai, d.hotkeys.ai);
         assert_eq!(c.hotkeys.notes, d.hotkeys.notes);
         assert_eq!(c.ai.model, d.ai.model);

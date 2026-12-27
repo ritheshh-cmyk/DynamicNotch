@@ -42,6 +42,10 @@ import contracts
 
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _u32 = ctypes.WinDLL("user32", use_last_error=True)
+# Match the notch's physical-pixel hit targets on scaled Windows displays.
+# Without per-monitor DPI awareness, Windows virtualizes region bounds to 96 DPI.
+if hasattr(_u32, "SetProcessDpiAwarenessContext"):
+    _u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 _ole32 = ctypes.OleDLL("ole32")
 _powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
 
@@ -217,6 +221,8 @@ _u32.GetWindowRgnBox.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
 _u32.GetWindowRgnBox.restype = ctypes.c_int
 _u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 _u32.GetWindowLongW.restype = wintypes.LONG
+_u32.IsWindowVisible.argtypes = [wintypes.HWND]
+_u32.IsWindowVisible.restype = wintypes.BOOL
 _u32.OpenClipboard.argtypes = [wintypes.HWND]
 _u32.OpenClipboard.restype = wintypes.BOOL
 _u32.CloseClipboard.argtypes = []
@@ -540,6 +546,8 @@ class NotchInstance:
         pre_files: dict[str, str | bytes] | None = None,
     ) -> None:
         self.exe_source = exe_path or resolve_binary().path
+        if contracts.SIDECAR and not self.exe_source.samefile(os.environ["DN_E2E_EXE"]):
+            raise RuntimeError("Isolated tests must use the verified executable")
         self.tmp_dir = Path(tempfile.mkdtemp(prefix="dn_e2e_"))
         self.appdata_root = self.tmp_dir / "appdata"
         self.localappdata_root = self.tmp_dir / "localappdata"
@@ -606,6 +614,7 @@ class NotchInstance:
         env["USERPROFILE"] = str(self.profile_root)
         env["DN_DEBUG"] = "1"
         env.update(self.extra_env)
+        env["DN_ISOLATED"] = "sidecar" if contracts.SIDECAR else "1"
         return env
 
     def start(self, args: list[str] | None = None, timeout: float = 8.0) -> "NotchInstance":
@@ -783,6 +792,8 @@ def run_cli_oneshot(
     allow_with_live: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run a non-GUI CLI invocation (`--help` always safe; IPC guarded)."""
+    if contracts.SIDECAR and (not args or args[0] not in contracts.HELP_FLAGS):
+        raise unittest.SkipTest("Sidecar CLI tests must use NotchInstance.run_cli_forward")
     if not allow_with_live:
         require_isolated_session(f"CLI invocation {args!r}")
     exe = exe_path or resolve_binary().path

@@ -39,36 +39,51 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
-use crate::gfx::Gfx;
+use crate::gfx::{Gfx, Hardware};
+use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+mod glass;
+mod layered;
 use crate::util::{Color, Rect};
+use layered::Layered;
 
-pub struct Host {
-    _dq: DispatcherQueueController,
+pub struct Composition {
     pub compositor: Compositor,
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     backdrop: SpriteVisual,
     backdrop_geom: CompositionRoundedRectangleGeometry,
-    backdrop_visible: bool,
+    backdrop_mode: Option<bool>,
+    rim: Option<glass::Rim>,
     _content: SpriteVisual,
     sbrush: CompositionSurfaceBrush,
     swapchain: IDXGISwapChain1,
     dc: ID2D1DeviceContext,
     pub size: (i32, i32),
-    pub bars: Bars,
+    bars: Option<Bars>,
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
 
-impl Host {
-    pub fn new(hwnd: HWND, gfx: &Gfx, w: i32, h: i32) -> Result<Self> {
+impl Composition {
+    pub fn new(hwnd: HWND, gfx: &Hardware, w: i32, h: i32) -> Result<Self> {
         unsafe {
-            let dq = CreateDispatcherQueueController(DispatcherQueueOptions {
-                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_NONE,
+            // Only one queue is allowed on a thread, even after switching
+            // to software rendering and back.
+            thread_local! {
+                static QUEUE: std::cell::OnceCell<DispatcherQueueController>=const{std::cell::OnceCell::new()};
+            }
+            QUEUE.with(|slot| -> Result<()> {
+                if slot.get().is_none() {
+                    let dq = CreateDispatcherQueueController(DispatcherQueueOptions {
+                        dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                        threadType: DQTYPE_THREAD_CURRENT,
+                        apartmentType: DQTAT_COM_NONE,
+                    })?;
+                    let _ = slot.set(dq);
+                }
+                Ok(())
             })?;
             let compositor = Compositor::new()?;
             let desktop: ICompositorDesktopInterop = compositor.cast()?;
@@ -79,8 +94,7 @@ impl Host {
 
             // Blurred backdrop
             let backdrop = compositor.CreateSpriteVisual()?;
-            let brush = compositor.CreateHostBackdropBrush()?;
-            backdrop.SetBrush(&brush)?;
+
             backdrop.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
             let backdrop_geom = compositor.CreateRoundedRectangleGeometry()?;
             let clip = compositor.CreateGeometricClipWithGeometry(&backdrop_geom)?;
@@ -102,17 +116,16 @@ impl Host {
             content.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
             root.Children()?.InsertAtTop(&content)?;
 
-            let bars = Bars::new(&compositor)?;
-            root.Children()?.InsertAtTop(&bars.root)?;
+            let bars = None;
 
             Ok(Self {
-                _dq: dq,
                 compositor,
                 _target: target,
                 _root: root,
                 backdrop,
                 backdrop_geom,
-                backdrop_visible: false,
+                backdrop_mode: None,
+                rim: None,
                 _content: content,
                 sbrush,
                 swapchain,
@@ -120,6 +133,23 @@ impl Host {
                 size: (w, h),
                 bars,
             })
+        }
+    }
+
+    pub fn visualizer(&mut self, state: Option<(Rect, Color, f32, bool)>) {
+        if let Some((r, c, a, playing)) = state {
+            if self.bars.is_none() {
+                if let Ok(b) = Bars::new(&self.compositor) {
+                    if self._root.Children().and_then(|v| v.InsertAtTop(&b.root)).is_ok() {
+                        self.bars = Some(b);
+                    }
+                }
+            }
+            if let Some(b) = &mut self.bars {
+                b.update(r, c, a, playing);
+            }
+        } else if let Some(b) = self.bars.take() {
+            let _ = self._root.Children().and_then(|v| v.Remove(&b.root));
         }
     }
 
@@ -168,14 +198,14 @@ impl Host {
     /// Replace the render context. A D2D device context keeps glyph caches
     /// and scratch buffers alive; dropping it when the notch goes idle hands
     /// that memory back (tens of MB on integrated GPUs).
-    pub fn reset_dc(&mut self, gfx: &Gfx) {
+    pub fn reset_dc(&mut self, gfx: &Hardware) {
         if let Ok(dc) = unsafe { gfx.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) } {
             self.dc = dc;
         }
     }
 
     /// After a device loss: rebuild the swap chain on the new device.
-    pub fn set_rendering_device(&mut self, gfx: &Gfx) -> Result<()> {
+    pub fn set_rendering_device(&mut self, gfx: &Hardware) -> Result<()> {
         unsafe {
             let (w, h) = self.size;
             let swapchain = create_swapchain(gfx, w, h)?;
@@ -191,29 +221,60 @@ impl Host {
     /// Position the blur behind the notch body (pixel coordinates).
     /// When attached (`!floating`), the rounded rect extends above the window so
     /// only the bottom corners are round; when floating, all four corners are round.
-    pub fn set_backdrop(&mut self, body_px: Rect, radius_px: f32, opacity: f32, floating: bool) {
-        let visible = opacity > 0.002;
-        if visible != self.backdrop_visible {
+    pub fn set_backdrop(&mut self, body: Rect, radius: f32, opacity: f32, floating: bool, liquid: bool) {
+        let visible = opacity > 0.002 && body.w > 0. && body.h > 0.;
+        let mode = visible.then_some(liquid);
+        if mode != self.backdrop_mode {
+            if let Some(rim) = self.rim.take() {
+                let _ = self._root.Children().and_then(|children| children.Remove(&rim.visual));
+            }
+            let _ = self.backdrop.SetBrush(None::<&CompositionBrush>);
+            if visible {
+                if let Ok(source) = self.compositor.CreateHostBackdropBrush() {
+                    let sigma = if liquid { 4.2 } else { 9. };
+                    if glass::brush(&self.compositor, &source, glass::FilterKind::Blur(sigma))
+                        .and_then(|b| self.backdrop.SetBrush(&b))
+                        .is_err()
+                    {
+                        let _ = self.backdrop.SetBrush(&source);
+                    }
+                    if liquid {
+                        let result = glass::Rim::new(&self.compositor, &source).and_then(|rim| {
+                            self._root.Children()?.InsertBelow(&rim.visual, &self.backdrop)?;
+                            Ok(rim)
+                        });
+                        match result {
+                            Ok(rim) => self.rim = Some(rim),
+                            Err(e) => crate::log!("glass: clear rim unavailable: {e}"),
+                        }
+                    }
+                }
+            }
             let _ = self.backdrop.SetIsVisible(visible);
-            self.backdrop_visible = visible;
+            self.backdrop_mode = mode;
         }
         if !visible {
             return;
         }
-        let r = radius_px.max(0.0);
-        if floating {
-            let _ = self.backdrop_geom.SetOffset(v2(body_px.x, body_px.y));
-            let _ = self.backdrop_geom.SetSize(v2(body_px.w, body_px.h));
-        } else {
-            let _ = self.backdrop_geom.SetOffset(v2(body_px.x, body_px.y - r));
-            let _ = self.backdrop_geom.SetSize(v2(body_px.w, body_px.h + r));
+        let r = radius.max(0.).min(body.w * 0.5).min(body.h * 0.5);
+        let outer = if floating { body } else { Rect::new(body.x, body.y - r, body.w, body.h + r) };
+        if let Some(rim) = self.rim.as_mut() {
+            if let Err(e) = rim.update(outer, r, opacity) {
+                crate::log!("glass: rim layout unavailable: {e}");
+                let _ = self._root.Children().and_then(|v| v.Remove(&rim.visual));
+                self.rim = None;
+            }
         }
-        let _ = self.backdrop_geom.SetCornerRadius(v2(r, r));
+        let inset = if self.rim.is_some() { (r * 0.2).min(12.) } else { 0. };
+        let inner = outer.inset(inset);
+        let _ = self.backdrop_geom.SetOffset(v2(inner.x, inner.y));
+        let _ = self.backdrop_geom.SetSize(v2(inner.w, inner.h));
+        let _ = self.backdrop_geom.SetCornerRadius(v2(r - inset, r - inset));
         let _ = self.backdrop.SetOpacity(opacity);
     }
 }
 
-unsafe fn create_swapchain(gfx: &Gfx, w: i32, h: i32) -> Result<IDXGISwapChain1> {
+unsafe fn create_swapchain(gfx: &Hardware, w: i32, h: i32) -> Result<IDXGISwapChain1> {
     let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: w.max(1) as u32,
@@ -281,17 +342,11 @@ impl Bars {
         })
     }
 
-    pub fn hide(&mut self) {
-        if self.visible {
-            let _ = self.root.SetIsVisible(false);
-            self.visible = false;
-        }
-    }
-
     /// Place the bars inside `r` (pixels) with the given opacity.
     pub fn update(&mut self, r: Rect, color: Color, opacity: f32, playing: bool) {
         if opacity <= 0.003 || r.w < 2.0 {
-            self.hide();
+            let _ = self.root.SetIsVisible(false);
+            self.visible = false;
             return;
         }
         if !self.visible {
@@ -361,5 +416,76 @@ impl Bars {
             g.StartAnimation(&off_name, &off_anim)?;
         }
         Ok(())
+    }
+}
+
+pub enum Host {
+    Gpu(Box<Composition>),
+    Cpu(Layered),
+}
+impl Host {
+    pub fn new(hwnd: HWND, gfx: &Gfx, w: i32, h: i32) -> Result<Self> {
+        if let Some(gpu) = &gfx.gpu {
+            Ok(Self::Gpu(Box::new(Composition::new(hwnd, gpu, w, h)?)))
+        } else {
+            Ok(Self::Cpu(Layered::new(hwnd, &gfx.d2d_factory, w, h)?))
+        }
+    }
+    pub fn resource_target(&self, gfx: &Gfx) -> Result<ID2D1RenderTarget> {
+        if let Self::Cpu(h) = self {
+            return h.target.cast();
+        }
+        unsafe {
+            gfx.gpu.as_ref().expect("GPU host").d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?.cast()
+        }
+    }
+    pub fn visualizer(&mut self, state: Option<(Rect, Color, f32, bool)>) {
+        if let Self::Gpu(h) = self {
+            h.visualizer(state)
+        }
+    }
+    pub fn resize(&mut self, w: i32, h: i32) -> Result<()> {
+        match self {
+            Self::Gpu(v) => v.resize(w, h),
+            Self::Cpu(v) => v.resize(w, h),
+        }
+    }
+    pub fn begin_draw(&self) -> Result<(ID2D1RenderTarget, POINT)> {
+        match self {
+            Self::Gpu(h) => {
+                let (dc, p) = h.begin_draw()?;
+                Ok((dc.into(), p))
+            }
+            Self::Cpu(h) => {
+                unsafe {
+                    h.target.BeginDraw();
+                }
+                Ok((h.target.clone().into(), POINT::default()))
+            }
+        }
+    }
+    pub fn end_draw(&self) -> Result<()> {
+        match self {
+            Self::Gpu(v) => v.end_draw(),
+            Self::Cpu(v) => v.present(),
+        }
+    }
+    pub fn reset_dc(&mut self, gfx: &Gfx) {
+        if let (Self::Gpu(h), Some(gpu)) = (self, &gfx.gpu) {
+            h.reset_dc(gpu)
+        }
+    }
+    pub fn set_rendering_device(&mut self, hwnd: HWND, gfx: &Gfx) -> Result<()> {
+        if let Self::Gpu(h) = self {
+            h.set_rendering_device(gfx.gpu.as_ref().expect("GPU host"))
+        } else {
+            *self = Self::new(hwnd, gfx, 64, 64)?;
+            Ok(())
+        }
+    }
+    pub fn set_backdrop(&mut self, body: Rect, radius: f32, opacity: f32, floating: bool, liquid: bool) {
+        if let Self::Gpu(h) = self {
+            h.set_backdrop(body, radius, opacity, floating, liquid)
+        }
     }
 }

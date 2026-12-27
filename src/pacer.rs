@@ -5,7 +5,7 @@
 //! an animation is running.  When idle the thread blocks on an event, so an
 //! idle notch costs exactly zero CPU.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ type WaitClockFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
 
 struct Shared {
     active: AtomicBool,
+    interval_us: AtomicU32,
     pending: AtomicBool,
     quit: AtomicBool,
     wake: isize, // HANDLE
@@ -38,6 +39,7 @@ impl Pacer {
         let ev = unsafe { CreateEventW(None, false, false, None).expect("CreateEvent") };
         let shared = Arc::new(Shared {
             active: AtomicBool::new(false),
+            interval_us: AtomicU32::new(4000),
             pending: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             wake: ev.0 as isize,
@@ -48,6 +50,9 @@ impl Pacer {
     }
 
     /// Keep frames coming until `stop` is called.
+    pub fn limit(&self, fps: u32) {
+        self.shared.interval_us.store(940_000 / fps, Ordering::Relaxed);
+    }
     pub fn start(&self) {
         if !self.shared.active.swap(true, Ordering::AcqRel) {
             unsafe {
@@ -118,9 +123,13 @@ fn run(s: Arc<Shared>, hwnd: SendHwnd) {
         }
         // Guard against waits that return immediately (no composition
         // happening, remote sessions...): never exceed ~250 fps.
+        let interval = Duration::from_micros(s.interval_us.load(Ordering::Relaxed) as u64);
         let el = last.elapsed();
-        if el < Duration::from_millis(4) {
-            std::thread::sleep(Duration::from_millis(4) - el);
+        if el < interval && el >= Duration::from_millis(4) {
+            continue;
+        }
+        if el < interval {
+            std::thread::sleep(interval - el);
         }
         last = Instant::now();
         // A frame message that was never consumed (dropped while the UI

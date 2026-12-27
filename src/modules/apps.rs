@@ -1,29 +1,25 @@
 //! Universal active-application context, live call activity, and quick window switcher.
 //!
-//! Uses an out-of-context `SetWinEventHook` on a dedicated `"apps-watch"` thread
-//! blocked inside `GetMessageW` — zero polling and zero idle CPU. Window list
-//! snapshots are refreshed lazily only when the notch expands.
+//! WinEvent notifications run on the existing UI message loop. Only inspect
+//! external foreground windows and refresh the list when opening Apps.
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PeekMessageW,
-    PostThreadMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GW_OWNER, MSG, OBJID_WINDOW, PM_NOREMOVE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow, CHILDID_SELF,
+    EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GW_OWNER, OBJID_WINDOW, SW_RESTORE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use super::{Activity, CardSize, Cx, Module, ModuleId, Slot, SystemEvent};
@@ -82,9 +78,7 @@ pub struct Apps {
     windows: Vec<AppInfo>,
     scroll: f32,
     copied_at: Option<Instant>,
-    thread_id: Arc<AtomicU32>,
-    stopped: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    hooks: Vec<HWINEVENTHOOK>,
 }
 
 impl Apps {
@@ -95,9 +89,7 @@ impl Apps {
             windows: Vec::new(),
             scroll: 0.0,
             copied_at: None,
-            thread_id: Arc::new(AtomicU32::new(0)),
-            stopped: Arc::new(AtomicBool::new(false)),
-            thread: None,
+            hooks: Vec::new(),
         }
     }
 
@@ -132,79 +124,39 @@ impl Module for Apps {
         self.stop();
         self.hwnd = cx.hwnd;
         SELF_HWND.store(cx.hwnd.0, Ordering::Release);
-        self.stopped.store(false, Ordering::SeqCst);
 
         // Seed current external foreground window once so the card isn't blank on boot.
         self.current = foreground_app(cx.hwnd.0);
 
-        let bus = cx.bus.clone();
-        let tid_slot = Arc::clone(&self.thread_id);
-        let stopped = Arc::clone(&self.stopped);
-        let initial = self.current.clone();
-
-        self.thread = std::thread::Builder::new()
-            .name("apps-watch".into())
-            .spawn(move || unsafe {
-                // Force creation of the thread message queue before publishing thread_id.
-                let mut msg = MSG::default();
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                let tid = GetCurrentThreadId();
-                tid_slot.store(tid, Ordering::SeqCst);
-                if stopped.load(Ordering::SeqCst) {
-                    tid_slot.store(0, Ordering::SeqCst);
-                    return;
-                }
-
-                let (last_hwnd, last_title) =
-                    initial.as_ref().map(|a| (a.hwnd, a.title.clone())).unwrap_or((0, String::new()));
-
-                HOOK_STATE.with(|cell| {
-                    *cell.borrow_mut() = Some(HookState { bus, last_hwnd, last_title });
-                });
-
-                // A single range between these IDs also subscribes to thousands
-                // of unrelated accessibility events across the whole desktop.
-                let hooks = [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_NAMECHANGE].map(|event| {
-                    SetWinEventHook(
-                        event,
-                        event,
-                        None,
-                        Some(win_event_cb),
-                        0,
-                        0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                    )
-                });
-
-                if hooks.iter().any(|hook| !hook.is_invalid()) {
-                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    for hook in hooks.into_iter().filter(|h| !h.is_invalid()) {
-                        let _ = UnhookWinEvent(hook);
-                    }
-                }
-
-                HOOK_STATE.with(|cell| {
-                    *cell.borrow_mut() = None;
-                });
-                tid_slot.store(0, Ordering::SeqCst);
-            })
-            .ok();
+        let (last_hwnd, last_title) = self.current.as_ref().map(|a| (a.hwnd, a.title.clone())).unwrap_or_default();
+        HOOK_STATE.with(|cell| *cell.borrow_mut() = Some(HookState { bus: cx.bus.clone(), last_hwnd, last_title }));
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_NAMECHANGE] {
+            let hook = unsafe {
+                SetWinEventHook(
+                    event,
+                    event,
+                    None,
+                    Some(win_event_cb),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !hook.is_invalid() {
+                self.hooks.push(hook);
+            }
+        }
     }
 
     fn stop(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        let tid = self.thread_id.swap(0, Ordering::SeqCst);
-        if tid != 0 {
+        for hook in self.hooks.drain(..) {
             unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                let _ = UnhookWinEvent(hook);
             }
         }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        HOOK_STATE.with(|cell| *cell.borrow_mut() = None);
+        self.windows.clear();
+        self.current = None;
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -927,7 +879,7 @@ fn inspect_window(hwnd: HWND) -> Option<AppInfo> {
     }
 }
 
-fn process_exe_name(pid: u32) -> Option<String> {
+pub(crate) fn process_exe_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }

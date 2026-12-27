@@ -3,7 +3,10 @@
 //! Modules describe their UI every frame; interaction is resolved against
 //! the input snapshot (hover position, press and click positions).
 
-use std::time::Instant;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use crate::bus::Bus;
 use crate::config::Config;
@@ -24,6 +27,25 @@ pub struct Input {
     pub wheel: f32,
 }
 
+/// UI-thread callback cost only. Worker time and shared GPU memory cannot
+/// reliably be attributed to a single module.
+pub struct ModuleCost {
+    pub id: &'static str,
+    pub active: Cell<bool>,
+    pub calls: Cell<u64>,
+    pub elapsed: Cell<Duration>,
+}
+impl ModuleCost {
+    pub fn new(id: &'static str) -> Self {
+        Self { id, active: Cell::new(false), calls: Cell::new(0), elapsed: Cell::new(Duration::ZERO) }
+    }
+    pub fn measure(&self, call: impl FnOnce()) {
+        let t = Instant::now();
+        call();
+        self.elapsed.set(self.elapsed.get() + t.elapsed());
+        self.calls.set(self.calls.get() + 1);
+    }
+}
 #[allow(dead_code)] // fields are for modules to use
 pub struct Ui<'p, 'a> {
     pub p: &'p mut Painter<'a>,
@@ -31,6 +53,7 @@ pub struct Ui<'p, 'a> {
     pub fx: &'p mut Effects,
     pub cfg: &'p Config,
     pub bus: &'p Bus,
+    pub costs: &'p [ModuleCost],
     pub now: Instant,
     /// Current accent color (album art driven or configured).
     pub accent: Color,
@@ -237,7 +260,12 @@ impl<'p, 'a> Ui<'p, 'a> {
         if hover {
             self.hot = true;
         }
-        self.p.fill_rounded(r, 16.0, if hover { palette::CARD_HOVER } else { palette::CARD });
+        if self.cfg.appearance.material() == crate::config::Material::Liquid {
+            self.p.fill_rounded(r, 16., Color::black(if hover { 0.10 } else { 0.18 }));
+            self.p.stroke_rounded(r.inset(0.5), 15.5, 1., Color::white(if hover { 0.24 } else { 0.13 }));
+        } else {
+            self.p.fill_rounded(r, 16.0, if hover { palette::CARD_HOVER } else { palette::CARD });
+        }
         interactive && self.clicked(r)
     }
 

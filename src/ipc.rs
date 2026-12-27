@@ -16,7 +16,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA};
 
-use crate::window::CLASS_NAME;
+use crate::window;
 
 pub const COPYDATA_MAGIC: usize = 0x4E4F_5443; // "NOTC"
 
@@ -37,14 +37,20 @@ USAGE:
   dynamic-notch ai <summarize|grammar|explain>   run one-click AI action on clipboard text
   dynamic-notch claude [--always]                Claude Code hook (reads JSON on stdin)
   dynamic-notch expand [page]                    open on home|media|agents|apps|tools|ai|...
-  dynamic-notch pin [page] | unpin              keep the panel open or resume auto-close
+  dynamic-notch pin [page] | unpin               keep the panel open or resume auto-close
+  dynamic-notch widget <media|timer|notes>       show or close a detached widget
   dynamic-notch toggle | collapse | reload | quit
 ";
 
 /// Returns the mutex handle if we are the first instance.
 pub fn acquire_single_instance() -> Option<HANDLE> {
     unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\DynamicNotch.SingleInstance")).ok()?;
+        let name = if window::isolated() {
+            w!("Local\\DynamicNotch.TestInstance")
+        } else {
+            w!("Local\\DynamicNotch.SingleInstance")
+        };
+        let h = CreateMutexW(None, true, name).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             None
         } else {
@@ -56,7 +62,7 @@ pub fn acquire_single_instance() -> Option<HANDLE> {
 /// Forward `args` to the running instance. Returns false if none is running.
 pub fn send_to_running(args: &[String]) -> bool {
     unsafe {
-        let Ok(hwnd) = FindWindowW(CLASS_NAME, PCWSTR::null()) else { return false };
+        let Ok(hwnd) = FindWindowW(window::class_name(), PCWSTR::null()) else { return false };
         let payload = serde_json::to_vec(args).unwrap_or_default();
         let cds =
             COPYDATASTRUCT { dwData: COPYDATA_MAGIC, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut _ };

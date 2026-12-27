@@ -111,6 +111,21 @@ fn store_path() -> PathBuf {
 }
 
 impl Module for Notes {
+    fn widget_text(&self) -> String {
+        let text = self
+            .items
+            .iter()
+            .filter(|n| !n.done)
+            .take(3)
+            .map(|n| n.text.chars().take(48).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        if text.is_empty() {
+            "No open notes".into()
+        } else {
+            text
+        }
+    }
     fn id(&self) -> ModuleId {
         ID
     }

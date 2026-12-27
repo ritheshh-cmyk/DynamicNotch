@@ -5,6 +5,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Added a Surface selector to Style and the tray menu. Solid, Frosted and Liquid Glass work across the main island and the detached player. Liquid Glass adds a clearer live desktop rim, pointer highlights and a lightweight fallback.
+- Redesigned the compact, expanded and detached music player with cover-derived colors, live desktop blur on supported systems, smooth transitions and a draggable waveform.
+- Added system volume and mute to the player. The waveform uses the active application's peak meter when available. Lightweight mode keeps a static wave and updates playback time once a second.
+
+## [0.3.0]
+
+- Added detachable Music, Timer and Notes windows, gradient themes and wallpaper accents.
+- Added audio output selection, volume and mute per audio session, driver bass and treble presets, and optional synchronized lyrics lookup.
+- Added developer drafts for review, tests and refactoring plus an explicit clipboard fallback for inaccessible selections.
+- Added radio controls, battery health, optional hardware temperature readings and a Game Bar recording shortcut.
+- Added a smaller software rendering path for Lightweight and Ultra-light modes, hidden-state suspension and a module activity view.
+- Added verified installer downloads. Automatic installation requires opt-in and a matching trusted signing certificate.
+
+## [0.2.0]
+
+- Added a welcome panel, settings backup and restore, shortcut editor, diagnostics, update notifications and per-user Windows setup packages.
+- Added Ultra-light mode and a resource dashboard. Deferred graphics and device work, shared background jobs and reduced hidden and idle activity.
+- Added layout presets, movable pinned panels, presentation mode, a local prompt library, developer drafts and selection questions.
+- Added synchronized local lyrics, recent tracks, a music pause timer and a Devices panel with Windows tools, storage, connectivity and scheduled power actions.
+
 ## [0.1.0] - 2026-10-08
 
 The first public release.
@@ -42,5 +62,5 @@ The first public release.
 - Tray icon with modules, monitor, display options and autostart.
 - `%APPDATA%\DynamicNotch\config.toml` with hot reload; API keys are read only from the environment or a git-ignored `.env`.
 
-[Unreleased]: https://github.com/eigenes/DynamicNotch/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/eigenes/DynamicNotch/releases/tag/v0.1.0
+[Unreleased]: https://github.com/ritheshh-cmyk/DynamicNotch/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ritheshh-cmyk/DynamicNotch/releases/tag/v0.1.0

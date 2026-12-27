@@ -9,7 +9,6 @@ pub mod image;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::mem::ManuallyDrop;
 
 use windows::core::{Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
@@ -31,10 +30,23 @@ use crate::util::{utf16, wide, Color, Rect};
 // Devices
 // ---------------------------------------------------------------------------
 
-pub struct Gfx {
+pub struct Hardware {
     pub d3d: ID3D11Device,
-    pub d2d_factory: ID2D1Factory1,
     pub d2d_device: ID2D1Device,
+}
+impl Hardware {
+    fn new(factory: &ID2D1Factory1) -> Result<Self> {
+        unsafe {
+            let d3d = create_d3d_device()?;
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let d2d_device = factory.CreateDevice(&dxgi)?;
+            Ok(Self { d3d, d2d_device })
+        }
+    }
+}
+pub struct Gfx {
+    pub gpu: Option<Hardware>,
+    pub d2d_factory: ID2D1Factory1,
     pub dwrite: IDWriteFactory,
     pub fonts: FontNames,
 }
@@ -48,23 +60,22 @@ pub struct FontNames {
 }
 
 impl Gfx {
-    pub fn new() -> Result<Self> {
+    pub fn new(software: bool) -> Result<Self> {
         unsafe {
-            let d3d = create_d3d_device()?;
             let opts = D2D1_FACTORY_OPTIONS { debugLevel: D2D1_DEBUG_LEVEL_NONE };
             let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts))?;
-            let dxgi: IDXGIDevice = d3d.cast()?;
-            let d2d_device = d2d_factory.CreateDevice(&dxgi)?;
+            let gpu = if software { None } else { Some(Hardware::new(&d2d_factory)?) };
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = pick_fonts(&dwrite);
-            Ok(Self { d3d, d2d_factory, d2d_device, dwrite, fonts })
+            Ok(Self { gpu, d2d_factory, dwrite, fonts })
         }
     }
 
     pub fn set_budget(&self, lightweight: bool) {
         // Bound the Direct2D effect texture cache. Zero restores device defaults.
         unsafe {
-            self.d2d_device.SetMaximumTextureMemory(if lightweight { 4 * 1024 * 1024 } else { 0 });
+            let Some(gpu) = &self.gpu else { return };
+            gpu.d2d_device.SetMaximumTextureMemory(if lightweight { 4 * 1024 * 1024 } else { 0 });
         }
     }
 
@@ -72,20 +83,17 @@ impl Gfx {
     /// with integrated GPUs this memory is charged to the process.
     pub fn trim(&self) {
         unsafe {
-            self.d2d_device.ClearResources(0);
-            if let Ok(d) = self.d3d.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>() {
+            let Some(gpu) = &self.gpu else { return };
+            gpu.d2d_device.ClearResources(0);
+            if let Ok(d) = gpu.d3d.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>() {
                 d.Trim();
             }
         }
     }
 
-    /// Recreate the GPU devices after a device-lost error.
     pub fn recreate_devices(&mut self) -> Result<()> {
-        unsafe {
-            let d3d = create_d3d_device()?;
-            let dxgi: IDXGIDevice = d3d.cast()?;
-            self.d2d_device = self.d2d_factory.CreateDevice(&dxgi)?;
-            self.d3d = d3d;
+        if self.gpu.is_some() {
+            self.gpu = Some(Hardware::new(&self.d2d_factory)?);
         }
         Ok(())
     }
@@ -246,7 +254,7 @@ struct Fmt {
 }
 
 struct CachedBitmap {
-    brush: ID2D1BitmapBrush1,
+    brush: ID2D1BitmapBrush,
     w: u32,
     h: u32,
     last_used: u64,
@@ -267,13 +275,13 @@ struct CachedLayout {
 }
 
 pub struct Res {
-    dc: ID2D1DeviceContext,
+    dc: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     formats: HashMap<FmtKey, Fmt>,
     layouts: Vec<Option<CachedLayout>>,
     bitmaps: HashMap<u64, CachedBitmap>,
     tnum: Option<IDWriteTypography>,
-    shadow: Option<ID2D1Bitmap1>,
+    shadow: Option<ID2D1Bitmap>,
     /// Tessellated shapes kept on the GPU (see `Painter::fill_cached`).
     realizations: std::cell::RefCell<HashMap<RKey, (ID2D1GeometryRealization, u64)>>,
     frame: u64,
@@ -292,9 +300,8 @@ pub fn uq(v: i32) -> f32 {
 }
 
 impl Res {
-    pub fn new(gfx: &Gfx) -> Result<Self> {
+    pub fn new(gfx: &Gfx, dc: ID2D1RenderTarget) -> Result<Self> {
         unsafe {
-            let dc = gfx.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let brush = dc.CreateSolidColorBrush(&d2c(Color::white(1.0)), None)?;
             let tnum = gfx.dwrite.CreateTypography().ok();
             if let Some(t) = &tnum {
@@ -323,7 +330,11 @@ impl Res {
         self.layouts.fill_with(|| None);
     }
 
-    pub fn trim_idle(&mut self) {
+    pub fn trim_idle(&mut self, collapsed: bool) {
+        if collapsed {
+            self.bitmaps.clear();
+            self.realizations.get_mut().clear();
+        }
         self.clear_layouts();
         self.shadow = None;
         let f = self.frame;
@@ -418,7 +429,7 @@ impl TextLayout {
 
 #[allow(dead_code)]
 pub struct Painter<'a> {
-    pub dc: ID2D1DeviceContext,
+    pub dc: ID2D1RenderTarget,
     pub gfx: &'a Gfx,
     res: &'a mut Res,
     /// Global opacity multiplier for everything drawn.
@@ -431,7 +442,7 @@ pub struct Painter<'a> {
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(dc: ID2D1DeviceContext, gfx: &'a Gfx, res: &'a mut Res, scale: f32, ox: f32, oy: f32) -> Self {
+    pub fn new(dc: ID2D1RenderTarget, gfx: &'a Gfx, res: &'a mut Res, scale: f32, ox: f32, oy: f32) -> Self {
         let base = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: ox, M32: oy };
         unsafe {
             dc.SetTransform(&base);
@@ -474,6 +485,100 @@ impl<'a> Painter<'a> {
 
     pub fn pop_clip(&self) {
         unsafe { self.dc.PopAxisAlignedClip() }
+    }
+
+    pub fn tint(&self, r: Rect, radius: f32, from: Color, to: Color) {
+        unsafe {
+            let target: &ID2D1RenderTarget = &self.dc;
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0., color: d2c(from) },
+                D2D1_GRADIENT_STOP { position: 1., color: d2c(to) },
+            ];
+            let Ok(colors) = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: r.x, Y: r.y },
+                endPoint: Vector2 { X: r.right(), Y: r.bottom() },
+            };
+            if let Ok(b) = target.CreateLinearGradientBrush(&props, None, &colors) {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rf(r), radiusX: radius, radiusY: radius }, &b);
+            }
+        }
+    }
+    /// A single specular stroke along the glass edge. The two bright bands
+    /// follow the corner curvature without tessellating many individual arcs.
+    pub fn glass_edge(&self, r: Rect, radius: f32, amount: f32) {
+        let stops = [
+            (0., 0.26),
+            (0.035, 0.72),
+            (0.13, 0.19),
+            (0.38, 0.10),
+            (0.60, 0.22),
+            (0.83, 0.10),
+            (0.965, 0.63),
+            (1., 0.24),
+        ]
+        .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: d2c(Color::white(a * amount * self.alpha)) });
+        unsafe {
+            let Ok(colors) = self.dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            else {
+                return;
+            };
+            let props =
+                D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(r.x, r.y), endPoint: v2(r.right(), r.bottom()) };
+            if let Ok(b) = self.dc.CreateLinearGradientBrush(&props, None, &colors) {
+                self.dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: rf(r), radiusX: radius, radiusY: radius },
+                    &b,
+                    1.1,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// A clear inner bevel with a highlight that follows pointer input.
+    /// No timer or desktop capture is needed for a resting surface.
+    pub fn liquid_rim(&self, body: Rect, radius: f32, floating: bool, tint: Color, pointer: Option<(f32, f32)>) {
+        if body.w < 6. || body.h < 5. {
+            return;
+        }
+        let r = radius.min(body.h * 0.5).min(body.w * 0.5).max(0.);
+        let shape = if floating { body } else { Rect::new(body.x, body.y - r, body.w, body.h + r) };
+        self.push_clip(body);
+        self.tint(shape, r, tint.lerp(Color::white(1.), 0.23).with_a(0.16), Color::white(0.015));
+        let width = (r * 0.2).clamp(1.8, 7.);
+        self.stroke_rounded(shape.inset(width * 0.5), (r - width * 0.5).max(0.), width, Color::white(0.052));
+        self.stroke_rounded(shape.inset(width), (r - width).max(0.), 1., Color::black(0.125));
+        self.glass_edge(shape.inset(0.65), (r - 0.65).max(0.), 1.18);
+        self.stroke_rounded(shape.inset(1.65), (r - 1.65).max(0.), 0.85, Color::white(0.115));
+        if let Some((x, y)) = pointer.filter(|&(x, y)| body.contains(x, y)) {
+            // Light travels along the rim, never across text or control icons.
+            let stops = [(0., 0.67), (0.44, 0.24), (1., 0.)]
+                .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: d2c(Color::white(a * self.alpha)) });
+            unsafe {
+                if let Ok(stops) = self.dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                {
+                    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: v2(x, y),
+                        gradientOriginOffset: v2(0., 0.),
+                        radiusX: 116.,
+                        radiusY: 85.,
+                    };
+                    if let Ok(light) = self.dc.CreateRadialGradientBrush(&props, None, &stops) {
+                        let radius = (r - 1.35).max(0.);
+                        self.dc.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: rf(shape.inset(1.35)), radiusX: radius, radiusY: radius },
+                            &light,
+                            2.4,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        self.pop_clip();
     }
 
     pub fn fill_rect(&self, r: Rect, c: Color) {
@@ -609,6 +714,11 @@ impl<'a> Painter<'a> {
         });
     }
 
+    pub fn stroke_path(&self, g: &ID2D1Geometry, c: Color, width: f32) {
+        unsafe {
+            self.dc.DrawGeometry(g, self.brush(c), width, None);
+        }
+    }
     pub fn fill_geometry(&self, g: &ID2D1Geometry, c: Color) {
         unsafe { self.dc.FillGeometry(g, self.brush(c), None) }
     }
@@ -846,9 +956,8 @@ impl<'a> Painter<'a> {
                         bmp,
                         Some(&d),
                         opacity * self.alpha,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         Some(&s),
-                        None,
                     );
                 }
             }
@@ -886,15 +995,13 @@ impl<'a> Painter<'a> {
 
     fn create_bitmap(&self, img: &ImageData) -> Option<CachedBitmap> {
         unsafe {
-            let props = D2D1_BITMAP_PROPERTIES1 {
+            let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                colorContext: ManuallyDrop::new(None),
             };
             let bmp = self
                 .res
@@ -906,10 +1013,10 @@ impl<'a> Painter<'a> {
                     &props,
                 )
                 .ok()?;
-            let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            let bprops = D2D1_BITMAP_BRUSH_PROPERTIES {
                 extendModeX: D2D1_EXTEND_MODE_CLAMP,
                 extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             };
             let brush = self.res.dc.CreateBitmapBrush(&bmp, Some(&bprops), None).ok()?;
             Some(CachedBitmap { brush, w: img.width, h: img.height, last_used: self.res.frame })
@@ -923,7 +1030,7 @@ const SHADOW_SCALE: f32 = 2.0; // bitmap pixels per DIP
 
 /// Black gaussian falloff *outside* a rounded rect; transparent inside, so
 /// it never darkens translucent glass drawn on top.
-fn make_shadow_bitmap(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
+fn make_shadow_bitmap(dc: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
     let corner = (SHADOW_R + SHADOW_B) * SHADOW_SCALE;
     let n = (2.0 * corner + 2.0) as usize;
     let c = n as f32 * 0.5;
@@ -940,12 +1047,10 @@ fn make_shadow_bitmap(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
             px[(y * n + x) * 4 + 3] = (a * 255.0).round() as u8; // premultiplied black
         }
     }
-    let props = D2D1_BITMAP_PROPERTIES1 {
+    let props = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
         dpiX: 96.0,
         dpiY: 96.0,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-        colorContext: ManuallyDrop::new(None),
     };
     unsafe {
         dc.CreateBitmap(
@@ -1078,9 +1183,22 @@ impl PathBuilder {
             self.open.set(false);
         }
     }
+    pub fn end_open(&self) {
+        if self.open.replace(false) {
+            unsafe { self.sink.EndFigure(D2D1_FIGURE_END_OPEN) };
+        }
+    }
+
     fn finish(&self) {
         self.close();
     }
+}
+
+/// Keep dark glass legible over bright desktops. The software path uses
+/// stronger tint because it cannot filter the background behind text.
+pub fn liquid_surface(tint: Color, opacity: f32, live: bool) -> Color {
+    let alpha = if live { (0.28 + opacity * 0.32).clamp(0.45, 0.60) } else { 0.91 };
+    Color::hex(0x050912).lerp(tint, 0.18).with_a(alpha)
 }
 
 /// Notch silhouette: flush with the top edge, concave "ears" where it meets

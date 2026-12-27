@@ -21,13 +21,47 @@ pub const WM_APP_TRAY: u32 = WM_APP + 3;
 pub const WM_APP_FOREGROUND: u32 = WM_APP + 4;
 pub const WM_APP_DRAG: u32 = WM_APP + 5;
 
-pub const CLASS_NAME: PCWSTR = w!("DynamicNotch.Window");
+/// The test harness can run a temporary profile alongside a user's window.
+pub fn isolated() -> bool {
+    std::env::var("DN_ISOLATED").as_deref() == Ok("sidecar")
+}
+
+pub fn class_name() -> PCWSTR {
+    if isolated() {
+        w!("DynamicNotch.TestWindow")
+    } else {
+        w!("DynamicNotch.Window")
+    }
+}
 
 thread_local! {
     pub static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
 }
 
-pub fn create() -> Result<HWND> {
+pub(crate) fn target_style(software: bool) -> WINDOW_EX_STYLE {
+    if software {
+        WS_EX_LAYERED
+    } else {
+        WS_EX_NOREDIRECTIONBITMAP
+    }
+}
+pub fn renderer_style(hwnd: HWND, software: bool) {
+    unsafe {
+        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let mask = (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP).0 as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (old & !mask) | target_style(software).0 as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
+pub fn create(software: bool) -> Result<HWND> {
     unsafe {
         let hinst = GetModuleHandleW(None)?;
         let wc = WNDCLASSEXW {
@@ -35,13 +69,13 @@ pub fn create() -> Result<HWND> {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: CLASS_NAME,
+            lpszClassName: class_name(),
             ..Default::default()
         };
         RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            CLASS_NAME,
+            target_style(software) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class_name(),
             w!("Dynamic Notch"),
             WS_POPUP,
             0,

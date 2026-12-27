@@ -15,6 +15,7 @@ pub enum Action {
     Dictate,
     Notes,
     Pin,
+    Selection,
 }
 
 const BASE_ID: i32 = 0x4E00;
@@ -106,6 +107,7 @@ pub fn register_all(hwnd: HWND, cfg: &HotkeyCfg) -> (Vec<Registered>, Vec<String
         (Action::Dictate, &cfg.dictate),
         (Action::Notes, &cfg.notes),
         (Action::Pin, &cfg.pin),
+        (Action::Selection, &cfg.selection),
     ];
     for (i, (action, s)) in list.iter().enumerate() {
         if s.trim().is_empty() {
@@ -127,7 +129,7 @@ pub fn register_all(hwnd: HWND, cfg: &HotkeyCfg) -> (Vec<Registered>, Vec<String
 }
 
 pub fn unregister_all(hwnd: HWND) {
-    for i in 0..8 {
+    for i in 0..9 {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), BASE_ID + i);
         }
@@ -144,6 +146,7 @@ pub fn action_for_id(id: i32) -> Option<Action> {
         5 => Some(Action::Dictate),
         6 => Some(Action::Notes),
         7 => Some(Action::Pin),
+        8 => Some(Action::Selection),
         _ => None,
     }
 }

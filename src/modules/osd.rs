@@ -104,6 +104,20 @@ impl Osd {
     }
 
     /// Take the volume keys while a peek can be seen, give them back otherwise.
+    fn sync_volume(&mut self, cx: &Cx) {
+        if !cx.cfg.osd.volume {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(Cmd::Quit);
+            }
+        } else if self.tx.is_none() {
+            let (tx, rx) = channel();
+            let (bus, tx2) = (cx.bus.clone(), tx.clone());
+            if std::thread::Builder::new().name("osd-volume".into()).spawn(move || volume_worker(rx, tx2, bus)).is_ok()
+            {
+                self.tx = Some(tx);
+            }
+        }
+    }
     fn sync_brightness(&mut self, cx: &Cx) {
         if !cx.cfg.osd.brightness {
             self.brightness_stop = None;
@@ -172,11 +186,7 @@ impl Module for Osd {
     }
 
     fn start(&mut self, cx: &mut Cx) {
-        let (tx, rx) = channel();
-        let bus = cx.bus.clone();
-        let tx2 = tx.clone();
-        let _ = std::thread::Builder::new().name("osd-volume".into()).spawn(move || volume_worker(rx, tx2, bus));
-        self.tx = Some(tx);
+        self.sync_volume(cx);
         self.sync_brightness(cx);
         self.sync_keys(cx, crate::app::peeks_shown());
     }
@@ -194,6 +204,7 @@ impl Module for Osd {
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
             SystemEvent::ConfigReloaded => {
+                self.sync_volume(cx);
                 self.sync_brightness(cx);
                 self.sync_keys(cx, crate::app::peeks_shown());
             }

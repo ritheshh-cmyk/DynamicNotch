@@ -215,6 +215,11 @@ fn fmt_stopwatch(d: Duration, tenths: bool) -> String {
 }
 
 impl Module for Timer {
+    fn widget_text(&self) -> String {
+        self.remaining()
+            .map(|d| format!("{}  {}", fmt_countdown(d), if self.end.is_none() { "Paused" } else { "Remaining" }))
+            .unwrap_or_else(|| "Open Timer to set a countdown".into())
+    }
     fn id(&self) -> ModuleId {
         ID
     }
@@ -237,6 +242,14 @@ impl Module for Timer {
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
+            SystemEvent::Command { verb, .. } if verb == "widget-pause" => {
+                if self.timer_active() {
+                    self.pause_resume();
+                } else {
+                    cx.fx.open_page = Some(ID);
+                }
+                cx.fx.redraw = true;
+            }
             SystemEvent::Page(page) => self.expanded = *page == Some(ID),
             SystemEvent::ConfigReloaded => {
                 self.apply_cfg(cx);

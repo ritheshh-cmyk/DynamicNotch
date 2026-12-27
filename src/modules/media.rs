@@ -63,6 +63,7 @@ impl RepeatMode {
         }
     }
 
+    #[cfg(test)]
     fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -96,7 +97,9 @@ struct Snapshot {
 
 enum Cmd {
     Refresh,
+    MetadataChanged,
     PlayPause,
+    Pause,
     Next,
     Prev,
     Seek(f64),
@@ -106,7 +109,19 @@ enum Cmd {
     Quit,
 }
 
+mod audio;
+mod lyrics;
+mod player;
+pub use player::Skin;
+
 pub struct Media {
+    motion: player::Motion,
+    sound: player::Sound,
+    tools: bool,
+    scrub_window: usize,
+    widget: bool,
+    low: bool,
+    player_open: bool,
     snap: Snapshot,
     stamp: Instant,
     tx: Option<Sender<Cmd>>,
@@ -114,6 +129,11 @@ pub struct Media {
     expanded: bool,
     visible_page: bool,
     progress_ms: u64,
+    sleep: Option<Instant>,
+    recent: Vec<String>,
+    history: bool,
+    audio: Option<audio::Panel>,
+    lyrics: Option<lyrics::Lyrics>,
     linger: Duration,
     first: bool,
     /// Optimistic UI state after a click, until the worker confirms.
@@ -126,6 +146,13 @@ pub struct Media {
 impl Media {
     pub fn new() -> Self {
         Self {
+            motion: Default::default(),
+            sound: Default::default(),
+            tools: false,
+            widget: false,
+            low: false,
+            player_open: false,
+            scrub_window: 0,
             snap: Snapshot::default(),
             stamp: Instant::now(),
             tx: None,
@@ -133,6 +160,11 @@ impl Media {
             expanded: false,
             visible_page: false,
             progress_ms: 500,
+            sleep: None,
+            recent: Vec::new(),
+            history: false,
+            audio: None,
+            lyrics: None,
             linger: Duration::from_secs(20),
             first: true,
             pending_playing: None,
@@ -182,6 +214,37 @@ impl Media {
 }
 
 impl Module for Media {
+    fn player_skin(&self, now: Instant, reduced: bool) -> Option<Skin> {
+        self.snap.active.then(|| self.motion.skin(now, reduced))
+    }
+    fn music_window(&mut self, visible: bool, low: bool) {
+        self.widget = visible;
+        self.low = low;
+        if !visible && !self.player_open {
+            self.sound = Default::default();
+        }
+    }
+    fn draw_widget(&mut self, ui: &mut Ui, r: Rect) {
+        let skin = self.motion.skin(ui.now, ui.cfg.appearance.reduced_motion);
+        let style = ButtonStyle::default().scale(0.55).fg(Color::white(0.78));
+        if ui.icon_button(Rect::new(r.right() - 39., 6., 28., 28.), Icon::Close, style) {
+            ui.fx.commands.push(("widget".into(), vec![ID.into()]));
+        }
+        if ui.icon_button(Rect::new(r.x + 9., 6., 28., 28.), Icon::Music, style.fg(skin.accent)) {
+            self.tools = false;
+            self.history = false;
+            self.lyrics = None;
+            self.audio = None;
+            ui.fx.open_page = Some(ID);
+        }
+        ui.p.fill_rounded(Rect::centered(r.cx(), 19., 43., 3.), 1.5, Color::white(0.32));
+        let content = Rect::new(r.x + 18., r.y + 40., r.w - 36., r.h - 55.);
+        if self.snap.active {
+            self.player(ui, content, true);
+        } else {
+            ui.empty_state(content, Icon::Music, "Play music to get started");
+        }
+    }
     fn id(&self) -> ModuleId {
         ID
     }
@@ -203,6 +266,16 @@ impl Module for Media {
     }
 
     fn stop(&mut self) {
+        self.widget = false;
+        self.player_open = false;
+        self.tools = false;
+        self.sound = Default::default();
+        self.motion = Default::default();
+        self.sleep = None;
+        self.history = false;
+        self.recent.clear();
+        self.audio = None;
+        self.lyrics = None;
         self.send(Cmd::Quit);
         self.tx = None;
         self.snap = Snapshot::default();
@@ -211,9 +284,31 @@ impl Module for Media {
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
+        let msg = match msg.downcast::<lyrics::Lyrics>() {
+            Ok(loaded) => {
+                if self.lyrics.as_ref().is_some_and(|v| v.request == loaded.request) {
+                    self.lyrics = Some(*loaded);
+                    cx.fx.redraw = true;
+                }
+                return;
+            }
+            Err(msg) => msg,
+        };
         let Ok(s) = msg.downcast::<Snapshot>() else { return };
         let s = *s;
-        let track_changed = s.title != self.snap.title || s.artist != self.snap.artist;
+        let track_changed = s.title != self.snap.title || s.artist != self.snap.artist || self.snap.aumid != s.aumid;
+        let cover_changed = track_changed || s.art.as_ref().map(|a| a.id) != self.snap.art.as_ref().map(|a| a.id);
+        if cover_changed {
+            self.motion.change(&self.snap, &s, cx.now, cx.cfg.appearance.reduced_motion);
+            self.sound = Default::default();
+            self.scrub_frac = None;
+            if track_changed {
+                self.pending_playing = None;
+            }
+        }
+        if s.playing != self.snap.playing {
+            self.sound.refresh = None;
+        }
         if self.snap.playing && !s.playing {
             self.paused_at = Some(Instant::now());
         }
@@ -251,11 +346,21 @@ impl Module for Media {
         if !s.active || !s.can_seek {
             self.scrub_frac = None;
         }
-        cx.fx.redraw = self.visible_page
+        cx.fx.redraw |= self.visible_page
+            || self.widget
             || track_changed
             || self.snap.active != s.active
             || self.snap.playing != s.playing
             || self.snap.art.as_ref().map(|a| a.id) != s.art.as_ref().map(|a| a.id);
+        if track_changed {
+            self.lyrics = None;
+        }
+        if track_changed && !s.title.is_empty() {
+            let track = format!("{} · {}", s.title, s.artist);
+            self.recent.retain(|v| v != &track);
+            self.recent.insert(0, track);
+            self.recent.truncate(12);
+        }
         self.snap = s;
         self.stamp = Instant::now();
     }
@@ -263,6 +368,13 @@ impl Module for Media {
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
             SystemEvent::Page(page) => {
+                self.player_open = *page == Some(ID);
+                if !self.player_open && !self.widget {
+                    self.sound = Default::default();
+                }
+                if *page != Some(ID) {
+                    self.audio = None;
+                }
                 self.visible_page = matches!(page, Some("home" | ID));
                 self.progress_ms = if cx.cfg.general.lightweight || cx.cfg.appearance.reduced_motion {
                     1000
@@ -282,7 +394,8 @@ impl Module for Media {
                 self.linger = Duration::from_secs(cx.cfg.media.linger_after_pause_secs as u64)
             }
             SystemEvent::Command { verb, .. } => match verb.as_str() {
-                "playpause" | "play" | "pause" => self.toggle(),
+                "playpause" | "play" => self.toggle(),
+                "pause" => self.send(Cmd::Pause),
                 "next" => self.send(Cmd::Next),
                 "prev" | "previous" => self.send(Cmd::Prev),
                 _ => {}
@@ -292,14 +405,32 @@ impl Module for Media {
     }
 
     fn next_tick(&self) -> Option<Instant> {
-        if self.visible_page && self.snap.active && self.snap.playing {
-            return Some(Instant::now() + Duration::from_millis(self.progress_ms));
-        }
+        let live = self.widget
+            || (self.player_open && !self.tools && !self.history && self.audio.is_none() && self.lyrics.is_none());
+        let ms = if self.low {
+            1000
+        } else if live {
+            42
+        } else {
+            self.progress_ms
+        };
+        let progress = ((self.visible_page || self.widget) && self.snap.active && self.snap.playing)
+            .then(|| Instant::now() + Duration::from_millis(ms));
         // when the paused linger expires the activity disappears
-        self.paused_at.map(|t| t + self.linger).filter(|t| *t > Instant::now())
+        self.paused_at
+            .map(|t| t + self.linger)
+            .filter(|t| *t > Instant::now())
+            .into_iter()
+            .chain(progress)
+            .chain(self.sleep)
+            .min()
     }
 
     fn on_tick(&mut self, cx: &mut Cx) {
+        if self.sleep.is_some_and(|t| t <= cx.now) {
+            self.sleep = None;
+            self.send(Cmd::Pause);
+        }
         cx.fx.redraw = true;
     }
 
@@ -308,15 +439,15 @@ impl Module for Media {
             return None;
         }
         let left = match &self.snap.art {
-            Some(img) => Slot::Image(img.clone()),
+            Some(img) => self.motion.compact_art(img),
             None => Slot::Icon(Icon::Music, self.accent()),
         };
         Some(Activity {
             priority: if self.playing() { 50 } else { 10 },
             left,
-            right: Slot::Bars { color: self.accent(), playing: self.playing() },
+            right: Slot::Bars { title: self.snap.title.clone(), playing: self.playing() },
             wing: 1.05,
-            page: None,
+            page: Some(ID),
         })
     }
 
@@ -337,7 +468,16 @@ impl Module for Media {
         let art = Rect::new(r.x + pad, r.cy() - art_s * 0.5, art_s, art_s);
         if art_s >= 54.0 {
             match &self.snap.art {
-                Some(img) => ui.p.image(img, art, 14.0, 1.0),
+                Some(img) => {
+                    // Reuse the progress tick. No extra animation timer.
+                    let pulse = if self.snap.playing && !ui.cfg.general.lightweight && !ui.cfg.appearance.reduced_motion
+                    {
+                        1.5 * (1.0 + self.position().sin() as f32)
+                    } else {
+                        0.0
+                    };
+                    ui.p.image(img, art.inset_xy(pulse, pulse), 14.0, 1.0);
+                }
                 None => {
                     ui.p.fill_rounded(art, 14.0, Color::white(0.08));
                     ui.p.icon(Icon::Music, art.center_square(art_s * 0.4), palette::TEXT_FAINT);
@@ -412,10 +552,87 @@ impl Module for Media {
     }
 
     fn page_height(&self, _width: f32) -> f32 {
-        172.0
+        206.0
     }
 
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
+        // A paused player has no progress tick to redraw an opened menu.
+        if ui.interactive && ui.input.click.is_some() {
+            ui.fx.redraw = true;
+        }
+        if let Some(a) = &mut self.audio {
+            if a.draw(ui, r) {
+                self.audio = None;
+                ui.fx.redraw = true;
+            }
+            return;
+        }
+        if self.snap.active && !self.tools && !self.history && self.lyrics.is_none() {
+            self.player(ui, Rect::new(r.x + 5., r.y + 4., r.w - 10., r.h - 9.), false);
+            return;
+        }
+        let r = Rect::new(r.x, r.y, r.w, r.h - 34.0);
+        let sleep = self.sleep.map_or_else(
+            || "Sleep 30m".to_string(),
+            |t| format!("Cancel {}m", t.saturating_duration_since(ui.now).as_secs().div_ceil(60)),
+        );
+        let w = (r.w + 5.0) / 5.0;
+        for (i, label) in [
+            sleep.as_str(),
+            if self.history { "Player" } else { "Recent" },
+            if self.lyrics.is_some() { "Player" } else { "Lyrics" },
+            "Output",
+            "Mixer",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if ui.pill_button(
+                Rect::new(r.x + w * i as f32, r.bottom() + 7.0, w - 5.0, 27.0),
+                label,
+                None,
+                ButtonStyle::filled(Color::white(0.09)).fg(palette::TEXT),
+            ) {
+                match i {
+                    0 => {
+                        self.sleep = if self.sleep.is_some() { None } else { Some(ui.now + Duration::from_secs(1800)) }
+                    }
+                    1 => {
+                        self.history = !self.history;
+                        self.tools = false;
+                        self.lyrics = None;
+                    }
+                    2 => {
+                        self.history = false;
+                        self.tools = false;
+                        if self.lyrics.take().is_none() {
+                            self.lyrics = Some(lyrics::Lyrics::load(self.snap.title.clone(), ui.bus.clone()));
+                        }
+                    }
+                    _ => self.audio = Some(audio::Panel::open(i - 3)),
+                }
+                ui.fx.redraw = true;
+            }
+        }
+        let now_playing = self.position();
+        if let Some(lyrics) = &mut self.lyrics {
+            lyrics.draw(ui, r, now_playing, &self.snap);
+            return;
+        }
+        if self.history {
+            ui.caption("RECENTLY PLAYED  ·  THIS SESSION", Rect::new(r.x, r.y, r.w, 20.0));
+            if self.recent.is_empty() {
+                ui.empty_state(r, Icon::Music, "Play a track to start your history");
+            }
+            for (i, t) in self.recent.iter().take(5).enumerate() {
+                ui.p.text(
+                    t,
+                    Rect::new(r.x, r.y + 24.0 + 29.0 * i as f32, r.w, 27.0),
+                    &TextStyle::new(13.0, palette::TEXT),
+                );
+            }
+            return;
+        }
         let header_h = 22.0;
         let mut caption_w = r.w;
 
@@ -488,166 +705,32 @@ impl Module for Media {
             return;
         }
 
-        let accent = self.accent().brighten_for_dark();
-        let art_s = body_h.min(158.0).min(r.w - 276.0);
-        let art = Rect::new(r.x, body_y + (body_h - art_s) * 0.5, art_s, art_s);
-        match &self.snap.art {
-            Some(img) => ui.p.image(img, art, 14.0, 1.0),
-            None => {
-                ui.p.fill_rounded(art, 14.0, Color::white(0.08));
-                ui.p.icon(Icon::Music, art.center_square(art_s * 0.4), palette::TEXT_FAINT);
-            }
+        let style = ButtonStyle::filled(Color::white(0.10));
+        let w = (r.w - 10.) / 2.;
+        let cell = |i: usize| Rect::new(r.x + (w + 10.) * (i % 2) as f32, body_y + 12. + (i / 2) as f32 * 47., w, 38.);
+        if ui.pill_button(cell(0), "Back to player", Some(Icon::Prev), style) {
+            self.tools = false;
         }
-
-        let col_x = art.right() + 16.0;
-        let col = Rect::new(col_x, body_y, (r.right() - col_x).max(160.0), body_h);
-
-        // Quick action pills on the top-right of the detail column.
-        let copy_r = Rect::new(col.right() - 26.0, body_y, 26.0, 24.0);
+        if ui.pill_button(cell(1), "Music window", Some(Icon::Music), style) {
+            ui.fx.commands.push(("widget".into(), vec![ID.into()]));
+            self.tools = false;
+        }
+        if ui.pill_button(cell(2), "Ask AI", Some(Icon::Sparkle), style) {
+            ui.fx.commands.push((
+                "ask".into(),
+                vec![format!("Tell me about the song {} by {}", self.snap.title, self.snap.artist)],
+            ));
+        }
         let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-        let copy_style = ButtonStyle::filled(Color::white(0.08))
-            .fg(if copied { palette::GREEN } else { palette::TEXT_DIM })
-            .radius(12.0)
-            .scale(0.56);
-        if ui.icon_button(copy_r, if copied { Icon::Check } else { Icon::Copy }, copy_style) {
-            let copy_text = match (self.snap.artist.trim(), self.snap.title.trim()) {
-                ("", "") => String::new(),
-                ("", t) => t.to_string(),
-                (a, "") => a.to_string(),
-                (a, t) => format!("{a} - {t}"),
-            };
-            if !copy_text.is_empty() && clip::set_text(self.hwnd.hwnd(), &copy_text) {
+        if ui.pill_button(cell(3), if copied { "Copied" } else { "Copy track" }, Some(Icon::Copy), style) {
+            let text = [self.snap.artist.as_str(), self.snap.title.as_str()]
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" - ");
+            if !text.is_empty() && clip::set_text(self.hwnd.hwnd(), &text) {
                 self.copied_at = Some(Instant::now());
             }
-        }
-
-        let ask_w = 76.0;
-        let ask_r = Rect::new(copy_r.x - 6.0 - ask_w, body_y, ask_w, 24.0);
-        let title = if self.snap.title.is_empty() { "Unknown title" } else { &self.snap.title };
-        let artist = if self.snap.artist.is_empty() { "Unknown artist" } else { &self.snap.artist };
-        if ui.pill_button(ask_r, "Ask AI", Some(Icon::Sparkle), ButtonStyle::filled(accent.with_a(0.18)).fg(accent)) {
-            ui.fx.commands.push(("ask".into(), vec![format!("Tell me about the song {} by {}", title, artist)]));
-        }
-
-        let title_w = (ask_r.x - col.x - 10.0).max(60.0);
-        ui.p.text(
-            title,
-            Rect::new(col.x, body_y + 1.0, title_w, 22.0),
-            &TextStyle::new(15.5, palette::TEXT).semibold(),
-        );
-        let sub = if !self.snap.artist.is_empty() {
-            self.snap.artist.as_str()
-        } else if self.snap.app != title {
-            self.snap.app.as_str()
-        } else {
-            ""
-        };
-        ui.p.text(sub, Rect::new(col.x, body_y + 25.0, col.w, 18.0), &TextStyle::new(12.5, palette::TEXT_DIM));
-
-        // Interactive smooth timeline scrub bar.
-        let bar_y = body_y + 56.0;
-        let pos = self.position();
-        let dur = self.snap.duration;
-        let bar = Rect::new(col.x, bar_y, col.w, 5.0);
-        let hit = bar.inset_xy(0.0, -9.0);
-        let seekable = self.snap.can_seek && dur > 0.0;
-        let hover = seekable && ui.hovered(hit);
-        if hover {
-            ui.hot = true;
-        }
-        if seekable && ui.interactive {
-            if ui.input.down.is_some_and(|(dx, dy)| hit.contains(dx, dy)) {
-                if let Some((mx, _)) = ui.input.mouse {
-                    self.scrub_frac = Some(((mx - bar.x) / bar.w).clamp(0.0, 1.0));
-                    ui.hot = true;
-                }
-            } else if ui.input.down.is_none() {
-                if let Some(f) = ui.clicked_at(hit) {
-                    self.scrub_frac = None;
-                    let target = f as f64 * dur;
-                    self.snap.position = target;
-                    self.stamp = Instant::now();
-                    self.send(Cmd::Seek(target));
-                } else if let Some(f) = self.scrub_frac.take() {
-                    let target = f as f64 * dur;
-                    self.snap.position = target;
-                    self.stamp = Instant::now();
-                    self.send(Cmd::Seek(target));
-                }
-            }
-        } else {
-            self.scrub_frac = None;
-        }
-
-        let frac = self.scrub_frac.unwrap_or_else(|| if dur > 0.0 { (pos / dur) as f32 } else { 0.0 }).clamp(0.0, 1.0);
-        let display_pos = if self.scrub_frac.is_some() { frac as f64 * dur } else { pos };
-        let active_bar = hover || self.scrub_frac.is_some();
-        let bar_draw = if active_bar { Rect::new(bar.x, bar.y - 1.0, bar.w, 7.0) } else { bar };
-        ui.progress(bar_draw, frac, accent);
-        if active_bar {
-            let thumb = Rect::centered(bar.x + bar.w * frac, bar.cy(), 11.0, 11.0);
-            ui.p.fill_rounded(thumb, 5.5, Color::white(0.98));
-        }
-
-        if dur > 0.0 {
-            let ts = TextStyle::new(10.5, palette::TEXT_FAINT).display();
-            ui.p.text(&format_duration(display_pos), Rect::new(col.x, bar_y + 10.0, 64.0, 14.0), &ts);
-            ui.p.text(
-                &format!("-{}", format_duration((dur - display_pos).max(0.0))),
-                Rect::new(col.right() - 64.0, bar_y + 10.0, 64.0, 14.0),
-                &ts.right(),
-            );
-        }
-
-        // Bottom transport row: Shuffle pill, Prev, Play/Pause, Next, Repeat pill.
-        let cy = body_y + body_h - 19.0;
-        let pill_h = 26.0;
-        let shuf_r = Rect::new(col.x, cy - pill_h * 0.5, 56.0, pill_h);
-        let shuf_style = if self.snap.shuffle {
-            ButtonStyle::filled(accent.with_a(0.24)).fg(accent)
-        } else {
-            ButtonStyle::filled(Color::white(0.06)).fg(if self.snap.can_shuffle {
-                palette::TEXT_DIM
-            } else {
-                palette::TEXT_FAINT
-            })
-        };
-        if ui.pill_button(shuf_r, "Shuf", None, shuf_style) {
-            self.send(Cmd::ToggleShuffle);
-        }
-
-        let big = 38.0;
-        let small = 32.0;
-        let cx = col.cx();
-        let style = ButtonStyle::default().scale(0.5);
-        let prev = Rect::centered(cx - big * 0.5 - 12.0 - small * 0.5, cy, small, small);
-        let play = Rect::centered(cx, cy, big, big);
-        let next = Rect::centered(cx + big * 0.5 + 12.0 + small * 0.5, cy, small, small);
-        let dim = |on: bool| if on { palette::TEXT } else { palette::TEXT_FAINT };
-        if ui.icon_button(prev, Icon::Prev, style.fg(dim(self.snap.can_prev))) {
-            self.send(Cmd::Prev);
-        }
-        let pp = if self.playing() { Icon::Pause } else { Icon::Play };
-        if ui.icon_button(play, pp, ButtonStyle::filled(Color::white(0.14)).fg(palette::TEXT).scale(0.54)) {
-            self.toggle();
-        }
-        if ui.icon_button(next, Icon::Next, style.fg(dim(self.snap.can_next))) {
-            self.send(Cmd::Next);
-        }
-
-        let rep_w = 58.0;
-        let rep_r = Rect::new(col.right() - rep_w, cy - pill_h * 0.5, rep_w, pill_h);
-        let rep_style = if self.snap.repeat != RepeatMode::Off {
-            ButtonStyle::filled(accent.with_a(0.24)).fg(accent)
-        } else {
-            ButtonStyle::filled(Color::white(0.06)).fg(if self.snap.can_repeat {
-                palette::TEXT_DIM
-            } else {
-                palette::TEXT_FAINT
-            })
-        };
-        if ui.pill_button(rep_r, self.snap.repeat.label(), Some(Icon::Refresh), rep_style) {
-            self.send(Cmd::CycleRepeat);
         }
     }
 }
@@ -709,7 +792,13 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                 last_key.clear();
                 last_art = None;
                 if let Some(s) = current {
-                    let t0 = s.MediaPropertiesChanged(&refresh_handler(&tx)).unwrap_or(0);
+                    let notify = tx.clone();
+                    let t0 = s
+                        .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                            let _ = notify.send(Cmd::MetadataChanged);
+                            Ok(())
+                        }))
+                        .unwrap_or(0);
                     let t1 = s.PlaybackInfoChanged(&refresh_handler(&tx)).unwrap_or(0);
                     let t2 = s.TimelinePropertiesChanged(&refresh_handler(&tx)).unwrap_or(0);
                     session = Some((s, [t0, t1, t2]));
@@ -751,9 +840,20 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
             let s = session.as_ref().map(|(s, _)| s);
             match c {
                 Cmd::Refresh => refresh = true,
+                // Some players send artwork after the title, or replace a placeholder.
+                Cmd::MetadataChanged => {
+                    last_key.clear();
+                    refresh = true;
+                }
                 Cmd::Quit => {
                     unbind_session(&mut session);
                     return;
+                }
+                Cmd::Pause => {
+                    if let Some(s) = s {
+                        let _ = s.TryPauseAsync().and_then(|o| o.join());
+                    }
+                    refresh = true;
                 }
                 Cmd::PlayPause => {
                     if let Some(s) = s {
@@ -859,7 +959,13 @@ fn read_snapshot(s: &Session, last_key: &mut String, last_art: &mut Option<Image
         snap.artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
         let key = format!("{}\u{1}{}\u{1}{}", snap.aumid, snap.title, snap.artist);
         if key != *last_key || last_art.is_none() {
-            *last_art = props.Thumbnail().ok().and_then(|t| load_thumbnail(&t));
+            let cover = props.Thumbnail().ok().and_then(|t| load_thumbnail(&t));
+            // Keep the D2D bitmap and motion state for repeated identical artwork.
+            if !matches!((&cover, &*last_art), (Some(a), Some(b))
+                if a.width == b.width && a.height == b.height && a.pixels == b.pixels)
+            {
+                *last_art = cover;
+            }
             *last_key = key;
         }
         snap.art = last_art.clone();
@@ -932,6 +1038,7 @@ fn crop_letterbox(img: ImageData) -> ImageData {
 
 fn friendly_app(aumid: &str) -> String {
     // Packaged apps: "Publisher.AppName_hash!EntryPoint" → use the package name.
+    let aumid = aumid.rsplit(['\\', '/']).next().unwrap_or(aumid);
     let s = aumid.split_once('!').map_or(aumid, |(pkg, _)| pkg);
     let s = s.trim_end_matches(".exe").trim_end_matches(".EXE");
     let s = s.split('_').next().unwrap_or(s);
@@ -989,7 +1096,37 @@ mod tests {
         assert_eq!(friendly_app("Microsoft.MediaPlayer_8wekyb3d8bbwe!App"), "Media Player");
         assert_eq!(friendly_app("vlc.exe"), "VLC");
         assert_eq!(friendly_app("brave.exe"), "Brave");
+        assert_eq!(friendly_app(r"C:\Music\Podcast.exe"), "Podcast");
         assert_eq!(friendly_app(""), "");
+    }
+
+    #[test]
+    fn player_only_ticks_while_visible_and_playing() {
+        let mut m = Media::new();
+        m.snap.active = true;
+        m.snap.playing = true;
+        assert!(m.next_tick().is_none());
+        m.music_window(true, false);
+        let before = Instant::now();
+        assert!(m.next_tick().unwrap() >= before + Duration::from_millis(42));
+        assert!(m.next_tick().unwrap() <= Instant::now() + Duration::from_millis(42));
+        m.music_window(true, true);
+        let before = Instant::now();
+        assert!(m.next_tick().unwrap() >= before + Duration::from_secs(1));
+        m.snap.playing = false;
+        assert!(m.next_tick().is_none());
+    }
+
+    #[test]
+    fn smart_expand_opens_the_player_and_hides_paused_activity_after_linger() {
+        let mut m = Media::new();
+        m.snap.active = true;
+        m.snap.playing = true;
+        assert_eq!(m.activity().unwrap().page, Some(ID));
+        m.snap.playing = false;
+        m.paused_at = Some(Instant::now() - Duration::from_secs(21));
+        assert!(m.activity().is_none());
+        assert!(m.next_tick().is_none());
     }
 
     #[test]

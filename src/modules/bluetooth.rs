@@ -86,6 +86,15 @@ enum BtMsg {
     },
 }
 
+static CONNECTED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub fn summary() -> String {
+    CONNECTED
+        .lock()
+        .ok()
+        .map(|v| v.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "No connected Bluetooth devices reported".into())
+}
 struct Device {
     name: String,
     kind: Kind,
@@ -143,6 +152,9 @@ impl Module for Bluetooth {
             let _ = tx.send(Ev::Quit);
         }
         self.devices.clear();
+        if let Ok(mut text) = CONNECTED.lock() {
+            text.clear();
+        }
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -211,6 +223,17 @@ impl Module for Bluetooth {
                     d.warned = false;
                 }
             }
+        }
+        if let Ok(mut text) = CONNECTED.lock() {
+            *text = self
+                .devices
+                .values()
+                .map(|d| match d.battery {
+                    Some(level) => format!("{}  {level}%", d.name),
+                    None => d.name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("   ·   ");
         }
         cx.fx.redraw = true;
     }

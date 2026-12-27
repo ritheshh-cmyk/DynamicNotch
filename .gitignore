@@ -6,6 +6,10 @@
 .env.*
 !.env.example
 *.key
+*.pfx
+*.p12
+*.pvk
+*.pem
 
 __pycache__/
 *.pyc

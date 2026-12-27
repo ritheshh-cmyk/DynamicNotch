@@ -2,7 +2,10 @@
 //! theme preset selectors that persist directly to `%APPDATA%\DynamicNotch\config.toml`
 //! while preserving user comments (`config::set_value`).
 
-use super::{Module, ModuleId};
+mod more;
+mod update;
+use super::{Cx, Key, Module, ModuleId, SystemEvent};
+use crate::config::Material;
 use crate::gfx::{Icon, TextStyle};
 use crate::ui::{ButtonStyle, Ui};
 use crate::util::{palette, Color, Rect};
@@ -10,11 +13,12 @@ use crate::util::{palette, Color, Rect};
 const ID: ModuleId = "settings";
 pub struct Settings {
     tab: usize,
+    extra: more::Extra,
 }
 
 impl Settings {
     pub fn new() -> Self {
-        Self { tab: 0 }
+        Self { tab: 0, extra: Default::default() }
     }
 }
 
@@ -29,6 +33,48 @@ impl Module for Settings {
         Icon::Settings
     }
 
+    fn start(&mut self, cx: &mut Cx) {
+        self.extra.check(cx, false);
+    }
+    fn on_message(&mut self, msg: Box<dyn std::any::Any + Send>, cx: &mut Cx) {
+        self.extra.message(msg, cx);
+    }
+    fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
+        if matches!(ev, SystemEvent::Exiting) {
+            self.extra.exit(&cx.cfg.general);
+        }
+        if let SystemEvent::Command { verb, .. } = ev {
+            if verb == "check-release" {
+                self.extra.check(cx, true);
+            }
+            if verb == "welcome" {
+                self.tab = 5;
+                self.extra.open("Welcome");
+                cx.fx.redraw = true;
+            }
+        }
+        if let SystemEvent::Page(page) = ev {
+            self.extra.visible = *page == Some(ID);
+            if !self.extra.visible {
+                self.extra.edit = None;
+            }
+        }
+        if matches!(ev, SystemEvent::ConfigReloaded) {
+            self.extra.check(cx, false);
+        }
+    }
+    fn next_tick(&self) -> Option<std::time::Instant> {
+        self.extra.tick(self.tab == 5)
+    }
+    fn on_tick(&mut self, cx: &mut Cx) {
+        self.extra.sample(cx);
+    }
+    fn wants_keyboard(&self) -> bool {
+        self.tab == 5 && self.extra.edit.is_some()
+    }
+    fn on_key(&mut self, k: Key, cx: &mut Cx) {
+        self.extra.key(k, cx);
+    }
     fn has_page(&self) -> bool {
         true
     }
@@ -38,11 +84,14 @@ impl Module for Settings {
     }
 
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
-        let tabs = ["Style", "Motion", "Home", "Modules", "Display"];
+        let tabs = ["Style", "Motion", "Home", "Modules", "Display", "More"];
         let step = (r.w + 4.0) / tabs.len() as f32;
         for (i, label) in tabs.iter().enumerate() {
             let tab = Rect::new(r.x + i as f32 * step, r.y - 3.0, step - 4.0, 21.0);
             if ui.pill_button(tab, label, None, choice_style(i == self.tab, ui.accent)) && self.tab != i {
+                if self.extra.edit.take().is_some() {
+                    ui.fx.keyboard_focus = Some(false);
+                }
                 self.tab = i;
                 ui.fx.redraw = true;
             }
@@ -53,26 +102,27 @@ impl Module for Settings {
             2 => return draw_widgets(ui, body),
             3 => return draw_modules(ui, body),
             4 => return draw_display(ui, body),
+            5 => return self.extra.draw(ui, body),
             _ => {}
         }
         let ap = &ui.cfg.appearance;
         let general = &ui.cfg.general;
+        draw_material(ui, Rect::new(r.x, r.y + 25., r.w, 30.));
         let toggles = [
             ("Expand on hover", "general", "expand_on_hover", general.expand_on_hover),
             ("Floating island", "appearance", "floating", ap.floating),
             ("Hide in fullscreen", "general", "hide_in_fullscreen", general.hide_in_fullscreen),
-            ("Frosted glass", "appearance", "blur", ap.blur),
+            ("Border", "general", "border", general.border),
             ("Drop shadow", "appearance", "shadow", ap.shadow),
             ("Accent glow", "appearance", "glow", ap.glow),
         ];
         let cw = (r.w - 8.0) * 0.5;
         for (i, (label, section, key, val)) in toggles.into_iter().enumerate() {
-            let row = Rect::new(r.x + (i % 2) as f32 * (cw + 8.0), r.y + 22.0 + (i / 2) as f32 * 36.0, cw, 32.0);
+            let row = Rect::new(r.x + (i % 2) as f32 * (cw + 8.0), r.y + 61.0 + (i / 2) as f32 * 32.0, cw, 29.0);
             if draw_toggle_row(ui, row, label, val) {
                 ui.fx.save_config.push((section.into(), key.into(), (!val).to_string()));
             }
         }
-        ui.caption("SIZE & MOTION", Rect::new(r.x, r.y + 138.0, r.w, 18.0));
         for (i, (label, key, val, min, max)) in [
             ("Island top offset", "top_offset", ap.top_offset, 0.0, 48.0),
             ("Spring bounce", "bounce", ap.bounce, 0.0, 1.0),
@@ -108,6 +158,28 @@ impl Module for Settings {
                     format!("\"{}\"", label.to_lowercase()),
                 ));
             }
+        }
+    }
+}
+
+fn draw_material(ui: &mut Ui, r: Rect) {
+    let ap = &ui.cfg.appearance;
+    let current = ap.material();
+    let lite = ui.cfg.general.lightweight && current == Material::Liquid;
+    let label = if lite { "SURFACE · LITE" } else { "SURFACE" };
+    ui.caption(label, Rect::new(r.x, r.y, 96., r.h));
+    let group = Rect::new(r.x + 98., r.y, r.w - 98., r.h);
+    ui.p.fill_rounded(group, 15., Color::black(0.21));
+    let width = (group.w - 4.) / 3.;
+    for (i, (kind, name)) in Material::OPTIONS.into_iter().enumerate() {
+        let item = Rect::new(group.x + 2. + i as f32 * width, group.y + 2., width, group.h - 4.);
+        let style = if current == kind {
+            ButtonStyle::filled(palette::TEXT).fg(Color::hex(0x10131c))
+        } else {
+            ButtonStyle::filled(Color::white(0.)).fg(palette::TEXT)
+        };
+        if ui.pill_button(item, name, None, style) {
+            ui.fx.save_config.extend(ap.material_changes(kind));
         }
     }
 }
@@ -254,6 +326,10 @@ fn draw_modules(ui: &mut Ui, r: Rect) {
     let step = (r.w + 8.0) * 0.5;
     for (i, (id, label)) in entries.into_iter().enumerate() {
         let row = Rect::new(r.x + (i % 2) as f32 * step, r.y + (i / 2) as f32 * 28.5, step - 8.0, 25.5);
+        if ui.cfg.general.ultra_light && !crate::config::essential(id) {
+            ui.p.text(&format!("{label}  (paused)"), row.inset_xy(8.0, 0.0), &TextStyle::new(11.5, palette::TEXT_DIM));
+            continue;
+        }
         let on = ui.cfg.modules.is_enabled(id);
         if draw_toggle_row(ui, row, label, on) {
             ui.fx.save_config.push(("modules".into(), id.into(), (!on).to_string()));

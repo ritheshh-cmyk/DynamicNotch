@@ -24,7 +24,7 @@ pub const CMD_MON_PRIMARY: u32 = 200;
 pub const CMD_MON_ACTIVE: u32 = 201;
 pub const CMD_MON_BASE: u32 = 210;
 pub const CMD_AUTOSTART: u32 = 300;
-pub const CMD_BLUR: u32 = 301;
+pub const CMD_SURFACE: u32 = 310;
 pub const CMD_HOVER: u32 = 302;
 pub const CMD_FULLSCREEN: u32 = 303;
 pub const CMD_EDIT_CONFIG: u32 = 400;
@@ -39,7 +39,7 @@ pub struct MenuState {
     pub monitor_count: usize,
     pub monitor: String,
     pub autostart: bool,
-    pub blur: bool,
+    pub material: crate::config::Material,
     pub hover: bool,
     pub hide_fullscreen: bool,
 }
@@ -154,7 +154,11 @@ fn build(s: &MenuState) -> HMENU {
         let _ = AppendMenuW(menu, MF_POPUP, mons.0 as usize, PCWSTR(dt.as_ptr()));
 
         append(menu, CMD_HOVER, "Expand on hover", s.hover);
-        append(menu, CMD_BLUR, "Glass blur", s.blur);
+        let surface = CreatePopupMenu().unwrap_or_default();
+        for (i, (kind, label)) in crate::config::Material::OPTIONS.into_iter().enumerate() {
+            append(surface, CMD_SURFACE + i as u32, label, kind == s.material);
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, surface.0 as usize, w!("Surface"));
         append(menu, CMD_FULLSCREEN, "Hide in fullscreen apps", s.hide_fullscreen);
         append(menu, CMD_AUTOSTART, "Start with Windows", s.autostart);
         separator(menu);

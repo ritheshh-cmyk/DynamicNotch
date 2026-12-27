@@ -59,11 +59,11 @@ The notch has four sizes and moves between them with spring physics.
 
 ## Modules
 
-Each module is a single Rust file that sleeps until Windows tells it something changed. Turn any of them off from the tray menu or in the config.
+Use Settings or the tray menu to turn individual modules on and off. The app shares background workers and defers optional work until needed.
 
 | Module | What it does | Built on |
 | --- | --- | --- |
-| **Media** | Dedicated Music Player tab + Home card with album-art accent, multi-player session switcher, Shuffle & Repeat toggles, seekable timeline, and Ask AI / Copy track. | System Media Transport Controls |
+| **Media** | Compact track display, full player and floating Music window with album colors, transport controls, seek, lyrics and volume. The Home card and player switcher share the same session. | System Media Transport Controls |
 | **Timer** | Timers, Pomodoro work/break cycles (with Skip phase), Focus Mode peek suppression, and a stopwatch with split Laps, plus a countdown ring and done chime. | Ticks only while running |
 | **Downloads** | Browser downloads with size and speed, and a peek when they finish. Open the file or its folder. | `ReadDirectoryChangesW` |
 | **Clipboard** | Your recent copies: text, links, files and images. Click one to copy it again. | Memory only, skips password managers |
@@ -90,19 +90,57 @@ Each module is a single Rust file that sleeps until Windows tells it something c
 
 ## Quick start for Windows
 
-1. Download the zip for your PC from [Releases](https://github.com/ritheshh-cmyk/DynamicNotch/releases). If no release is available, download the matching artifact from a successful [CI run](https://github.com/ritheshh-cmyk/DynamicNotch/actions/workflows/ci.yml).
-   - `windows-x64` for most Intel and AMD PCs
-   - `windows-arm64` for Snapdragon and other Windows on ARM PCs
-2. Unzip it anywhere and run `dynamic-notch.exe`. There is no installer and no runtime to install.
-3. Hover over the notch or press **Ctrl+Alt+N** to open it. Use the gear for settings and right-click the tray icon to enable **Start with Windows**.
+1. Choose a build from [Releases](https://github.com/ritheshh-cmyk/DynamicNotch/releases). Most Intel and AMD PCs use **x64**. Snapdragon PCs use **ARM64**.
+2. For version 0.2.0 and later, run `DynamicNotch-Setup-x64.exe` or `DynamicNotch-Setup-arm64.exe` for a per-user installation. For a portable installation, extract the matching zip and run `dynamic-notch.exe`. Earlier releases may only include a zip.
+3. On first launch, choose your layout, startup preference and lightweight mode. You can return to this screen under **Settings > More > Welcome**. Hover over the notch or press **Ctrl+Alt+N** to open it.
 
-Core features work immediately without API keys. Ask AI and dictation require optional keys described below.
+Windows may warn about unsigned builds. Check the package hash with `Get-FileHash .\DynamicNotch-Setup-x64.exe -Algorithm SHA256` against the release checksums. Core features work without API keys.
 
-The exe isn't code-signed yet, so SmartScreen may warn the first time you run it. Choose **More info → Run anyway**.
+Windows 10 version 1903 or later is required. Windows 11 is recommended for frosted glass.
 
-**Requirements:** Windows 10 version 1903 or later. Windows 11 is recommended for the frosted glass.
+To update, quit the notch from the tray and run the new installer or replace the portable exe. To uninstall, use **Windows Settings > Apps > Installed apps**. Portable users can turn off Start with Windows, quit and remove the extracted folder. Both methods keep your profile in `%APPDATA%\DynamicNotch`.
 
-To update, quit the notch from the tray and replace the exe. Your settings live in `%APPDATA%\DynamicNotch` and are kept.
+## Using version 0.3.0
+
+### Set up your workspace
+
+- **Settings > More** opens independent Music, Timer and Notes windows. Drag the title bars to move them, then use the same button or the window’s close button to dismiss one. The three windows share the main app’s data and message loop.
+- **Navigation** lets you choose a preset and order up to six shortcuts. Pin a page, then hold **Alt** and drag to reposition the panel. Unpin to dock it again.
+- **Appearance** offers shapes, a border, accent colors, gradients, day and night themes and a wallpaper accent. The wallpaper option samples the cached Windows wallpaper locally. A fixed gradient takes precedence over the wallpaper tint. Opacity applies when blur is available.
+- **Presentation mode** hides activity previews, peeks and detached windows. You can still open individual pages. Enable gestures to control volume with the wheel, cycle activities with Shift + wheel or toggle playback with a middle click.
+
+### Changing the glass
+
+Open **Settings > Style > Surface** or right-click the island and choose **Surface**. Changes apply immediately and persist across restarts. Color themes are independent of the surface.
+
+- **Solid** turns off desktop blur.
+- **Frosted** keeps the original soft background blur.
+- **Liquid Glass** shows more of the live desktop through the notch, expanded pages and detached music window. A clearer, more saturated band of the live background follows the curved edge. The effect does not warp desktop pixels. The highlight follows the pointer unless Reduce motion is on. Windows without the edge effect retain the tint and reflections.
+
+For the full effect, enable **Floating island** and turn off Lightweight and Ultra-light. **Settings > More > Appearance** adjusts opacity. Lightweight mode and battery saving keep a darker, inexpensive Liquid Glass finish without the live background filters. Switching back restores the full effect. The app never needs a screenshot to draw the material.
+
+### Music and devices
+
+- **Music** picks colors from the current cover. Drag the wave to seek when the player supports it. The times show elapsed and remaining playback. Click the speaker to mute the default Windows output, or drag the slider for system volume.
+- Open **Music > … > Music window** to detach the player. Drag the top handle to move it. The music note brings the main player forward. The **…** menu also contains session switching, history, sleep, Ask AI, Copy track, Output and Mixer.
+- The wave responds to the playback app’s peak level when Windows exposes a unique matching output session. Otherwise it animates with elapsed time. No microphone or recording is used. Lightweight mode, reduced motion and disabling the visualizer keep the wave still as the playhead advances.
+- The player keeps the cover colors when you [change the glass](#changing-the-glass).
+- **Output** lists active playback devices. **Mixer** controls volume and mute for individual Windows audio sessions. Choose **Refresh** after starting another player. **EQ** has Flat, Warm, Voice and Bright presets on devices with both bass and treble controls. Drivers without these controls can use the Windows sound settings link.
+- **Lyrics** reads local synchronized lyrics first. Put a UTF-8 file such as `track-My Song.lrc` in the lyrics folder. Each line starts with a timestamp, for example `[00:12.50]First line`. Reopen Lyrics after editing. If the local file has no timed lyrics, **Search LRCLIB** sends the track title and artist to [LRCLIB](https://lrclib.net/docs) and checks for a synchronized match. A search only runs when you click it.
+- **Controls > Devices** shows storage, battery capacity and connectivity. Wi-Fi and Bluetooth can switch radios when Windows allows it. **Battery report** generates a local Windows report. **Temperature** looks for an existing LibreHardwareMonitor or OpenHardwareMonitor sensor provider. An ACPI thermal zone is shown separately when available. The app installs no monitoring driver.
+- **Record > Start / stop** sends the Game Bar shortcut for the active app. Use the [Windows recording indicator](https://support.microsoft.com/en-us/accessibility/windows/use-a-screen-reader-to-record-your-screen-with-xbox-game-bar) to confirm capture. Recording depends on Game Bar and the target app. Sleep and shutdown timers require confirmation and can be canceled on the same page.
+
+### Ask AI
+
+Use **Library** to save up to 30 prompts. **Code** can prepare a debugging, review, test or refactoring question from your draft, or from clipboard text when the draft is empty. Review the draft before sending it. The separate one-click clipboard presets send their request immediately.
+
+In **Settings > More > Shortcuts**, assign a key combination such as `Ctrl+Alt+Q` to Selection and press Enter. Highlight text in another app and press that shortcut to draft a question. If the app does not expose accessible text, copy the selection and choose **Use copied text**. Save an empty shortcut to disable it.
+
+### Maintenance
+
+- **Performance** updates CPU, working set and private memory every two seconds while visible. **Module activity** shows callback counts and time spent on the UI thread. Background work is excluded. Ultra-light keeps music, timers, notes, tools, battery and Settings, and pauses automatic update checks.
+- **Backup & reset** exports `settings-export.toml` and saves `settings-previous.toml` before an import or reset. Only import trusted files. They can change provider endpoints and startup behavior. Back up notes, prompts and credentials separately. **Diagnostics** can reload settings and open the log and config.
+- **Updates** checks the project’s GitHub releases manually or once a day when enabled. Download verification uses the installer digest, product and version. Automatic installation on exit is opt-in and requires a trusted installation and installer signed with the same certificate. This unsigned build requires manual installation.
 
 ## Hotkeys
 
@@ -126,10 +164,11 @@ Open the gear to adjust the notch.
 
 | Tab | What you can change |
 | --- | --- |
-| Style | Appearance, hover behavior, floating mode, themes and idle shape |
+| Style | Solid, Frosted or Liquid Glass, hover behavior, floating mode, themes and idle shape |
 | Motion | Lightweight mode, reduced motion, animation speed and opening the active task |
 | Home | Drag widgets to change their priority. The first four available widgets appear alongside music or the clock. Reset restores the default order. |
 | Modules | Turn individual features on or off. Settings stays available here. |
+| More | Performance, Appearance, Navigation, Shortcuts, Backup & reset, Diagnostics, Updates and Welcome |
 | Display | Preview width, scale and horizontal position. Choose Primary, Follow focus or click Display to cycle through screens. Each display number remembers its own offset. |
 
 Lightweight mode skips blur, shadows, glow, animated music bars and GPU sampling. It slows CPU and memory updates to once every two seconds and leaves your style choices intact. Reduce motion makes page changes instant. Both settings are optional.
@@ -205,6 +244,7 @@ dynamic-notch ask "convert 72F to C"            # ask the AI
 dynamic-notch expand timer                      # open the notch on a tab
 dynamic-notch pin settings                      # keep Settings open for tweaks
 dynamic-notch unpin                             # resume automatic closing
+dynamic-notch widget media                      # toggle a Music window, also timer or notes
 dynamic-notch toggle | expand | collapse | ai | reload | quit
 ```
 
@@ -227,7 +267,7 @@ It stays quiet while you're looking at the terminal Claude runs in, and peeks wh
 
 ## Performance
 
-Dynamic Notch uses Direct2D and the Windows compositor. The frame scheduler sleeps between updates. CPU and memory usage depend on the display, driver, enabled modules and foreground activity.
+Standard mode uses Direct2D and Windows Composition. Lightweight and Ultra-light render through a small software surface that shrinks on collapse. They skip creating a Direct3D device on startup. The frame scheduler sleeps between updates. CPU and memory usage depend on the display, driver, enabled modules and foreground activity.
 
 To measure a local release build with Python and `psutil`, quit the running notch and run the following commands. The script uses a temporary profile with weather, clipboard and notifications off. It reports process memory, handles and thread counts during repeated navigation, then measures CPU with Settings pinned and with the panel collapsed.
 
@@ -235,13 +275,14 @@ To measure a local release build with Python and `psutil`, quit the running notc
 cargo build --release --locked
 python tests_e2e/profile_dashboard.py --cycles 20
 python tests_e2e/profile_dashboard.py --cycles 20 --lightweight
+python tests_e2e/profile_dashboard.py --cycles 20 --ultra-light
 ```
 
 ## Privacy
 
-- No telemetry, no accounts, no update checks.
+- No telemetry. Update checks contact GitHub when requested or enabled.
 - Clipboard history is kept in memory only and cleared when you quit. Content that password managers mark as sensitive is never read.
-- Data leaves your PC only when you use AI or dictation: your prompt goes to OpenRouter, and your recording (plus the optional clean-up pass) goes to Groq.
+- AI and dictation send submitted content to your configured provider. Weather requests use your configured location. Saved library prompts are stored locally in plain text in `prompts.json`.
 - API keys are never written to the config or the log.
 
 ## Building from source
@@ -249,7 +290,7 @@ python tests_e2e/profile_dashboard.py --cycles 20 --lightweight
 You need [Rust](https://rustup.rs) (stable) and the MSVC build tools (Visual Studio Build Tools with "Desktop development with C++").
 
 ```powershell
-git clone https://github.com/eigenes/DynamicNotch.git
+git clone https://github.com/ritheshh-cmyk/DynamicNotch.git
 cd DynamicNotch
 cargo build --release
 .\target\release\dynamic-notch.exe
@@ -260,6 +301,13 @@ Debug builds keep a console window open for log output. To build for the other a
 ```powershell
 rustup target add aarch64-pc-windows-msvc   # or x86_64-pc-windows-msvc
 cargo build --release --target aarch64-pc-windows-msvc
+```
+
+For release packages, install Inno Setup 6 and use PowerShell. ARM64 builds require the matching MSVC libraries. Set `NOTCH_CERT_SHA1` to the thumbprint of a valid code-signing certificate in your current user store to sign the app, installer and uninstaller with the Windows SDK SignTool. Without a certificate the script warns and builds unsigned packages.
+
+```powershell
+.\scripts\package.ps1 -Architecture x64 -Installer
+.\scripts\package.ps1 -Architecture arm64 -Executable target/aarch64-pc-windows-msvc/release/dynamic-notch.exe -Installer
 ```
 
 Before opening a pull request, run the same checks as CI:
@@ -276,12 +324,14 @@ cargo test
 src/
   main.rs        entry point, single instance, command-line forwarding
   app.rs         notch state machine: modes, peeks, pages, hit testing
-  host.rs        Windows.UI.Composition visual tree and backdrop blur
+  host.rs        switches between software rendering and Windows Composition
+  host/          lightweight layered window surface
+  widgets.rs     detachable windows for music, notes and timers
   window.rs      Win32 window plumbing and message loop
   anim.rs        spring animations
   pacer.rs       frame pacing: draw only while something moves
   gfx/           Direct2D / DirectWrite drawing, icons, images
-  modules/       one file per module
+  modules/       app features and their on-demand helpers
   sys/           Windows helpers: audio, clipboard, drag and drop, HTTP, speech to text
   config.rs      config.toml, defaults and hot reload
   claude.rs      Claude Code hook bridge
@@ -302,20 +352,20 @@ Give it a switch in `[modules]` in [`src/config.rs`](src/config.rs) so it can be
 
 ### Releasing
 
-Add a section for the new version to [CHANGELOG.md](CHANGELOG.md), bump `version` in `Cargo.toml`, then tag and push:
+Add a section for the new version to [CHANGELOG.md](CHANGELOG.md), bump `version` in `Cargo.toml`, then push the tag to your release remote. These commands assume that remote is named `personal`.
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push personal v0.3.0
 ```
 
-The [release workflow](.github/workflows/release.yml) builds x64 and ARM64 zips, writes checksums and publishes the release with the changelog section as notes.
+The [release workflow](.github/workflows/release.yml) builds x64 and ARM64 installers and portable zips, writes checksums and publishes the release with the changelog section as notes.
 
 ## Troubleshooting
 
 - **The notch doesn't appear.** It hides while a fullscreen app is in front, and with `idle_style = "hidden"` it only shows on activity. Check the tray menu: **Hide notch** may be on.
 - **Ask AI or dictation says the key is missing.** Put the key in a `.env` file in one of the [places listed above](#ai-and-dictation-keys) and try again. The file is read on every request, so no restart is needed.
-- **Something else.** The log is at `%APPDATA%\DynamicNotch\notch.log`. Please attach the relevant lines when you [open an issue](https://github.com/eigenes/DynamicNotch/issues/new/choose), and check them for anything private first.
+- **Something else.** The log is at `%APPDATA%\DynamicNotch\notch.log`. Please attach the relevant lines when you [open an issue](https://github.com/ritheshh-cmyk/DynamicNotch/issues/new), and check them for anything private first.
 
 ## License
 

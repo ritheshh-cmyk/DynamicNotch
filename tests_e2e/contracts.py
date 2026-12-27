@@ -7,6 +7,7 @@ source contracts (v0.1.0 + Waves A, B, C). Zero dependency on Rust internals.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,15 @@ PREBUILT_EXE = (
 # Win32 / IPC constants
 MUTEX_NAME = "Local\\DynamicNotch.SingleInstance"
 WINDOW_CLASS = "DynamicNotch.Window"
+SIDECAR = os.environ.get("DN_E2E_SIDECAR") == "1"
+if SIDECAR:
+    # Fail closed on older binaries that only know the desktop instance.
+    MUTEX_NAME = "Local\\DynamicNotch.TestInstance"
+    WINDOW_CLASS = "DynamicNotch.TestWindow"
+    data = Path(os.environ["DN_E2E_EXE"]).read_bytes()
+    if any(name.encode("utf-16le") not in data for name in (MUTEX_NAME, WINDOW_CLASS)):
+        raise RuntimeError("This binary does not support isolated window and mutex names")
+    del data
 WINDOW_TITLE = "Dynamic Notch"
 COPYDATA_MAGIC = 0x4E4F_5443  # "NOTC"
 

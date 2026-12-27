@@ -59,6 +59,9 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("DynamicNotch");
 
 pub fn set_autostart(on: bool) -> bool {
+    if std::env::var_os("DN_ISOLATED").is_some() {
+        return false;
+    }
     unsafe {
         if on {
             let Ok(exe) = std::env::current_exe() else { return false };

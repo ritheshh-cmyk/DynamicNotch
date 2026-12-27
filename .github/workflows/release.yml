@@ -37,18 +37,20 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - name: Package portable app and per-user installer
         shell: pwsh
         run: |
-          $name = "dynamic-notch-$env:TAG-windows-${{ matrix.arch }}"
-          $dir = "dist/$name"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/dynamic-notch.exe", README.md, LICENSE, CHANGELOG.md, .env.example $dir
-          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.7.3 -y --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup installation failed" }
+          }
+          ./scripts/package.ps1 -Architecture ${{ matrix.arch }} -Executable "target/${{ matrix.target }}/release/dynamic-notch.exe" -Installer
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.arch }}
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.exe
 
   publish:
     needs: build
@@ -63,7 +65,7 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: dist
-        run: sha256sum *.zip | tee SHA256SUMS.txt
+        run: sha256sum *.zip *.exe | tee SHA256SUMS.txt
       - name: Release notes
         run: |
           version="${TAG#v}"
@@ -77,14 +79,14 @@ jobs:
 
           ### Install
 
-          Download the zip for your PC, unzip it anywhere and run `dynamic-notch.exe`. Nothing else to install.
+          Choose the Setup executable for a per-user install, or extract the portable zip and run `dynamic-notch.exe`.
 
-          | Zip | For |
+          | Architecture | For |
           | --- | --- |
-          | `windows-x64` | Most Intel and AMD PCs |
-          | `windows-arm64` | Snapdragon and other Windows on ARM PCs |
+          | `x64` | Most Intel and AMD PCs |
+          | `arm64` | Snapdragon and other Windows on ARM PCs |
 
-          The exe isn't code-signed yet, so SmartScreen may warn the first time: choose **More info → Run anyway**. SHA-256 checksums are in `SHA256SUMS.txt`.
+          These packages are unsigned. Check the SHA-256 hash before running them. SHA-256 checksums are in `SHA256SUMS.txt`.
           EOF
           cat notes.md
       - name: Publish

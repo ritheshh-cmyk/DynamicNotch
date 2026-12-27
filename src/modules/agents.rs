@@ -149,6 +149,7 @@ struct AgentEvent {
 }
 
 enum AgentMsg {
+    Initial(HubSnapshot),
     Snapshot(HubSnapshot),
 }
 
@@ -317,11 +318,9 @@ impl Module for Agents {
         self.hwnd = cx.hwnd;
         self.bus = Some(cx.bus.clone());
 
-        // Populate immediately on startup without emitting peeks for historical turns.
+        // The worker reads history off the UI thread after registering its watches.
         let brain = antigravity_brain_dir();
         let claude = claude_dir();
-        let initial = HubSnapshot { antigravity: scan_antigravity(&brain), claude: scan_claude(&claude) };
-        self.apply_snapshot(initial, true, cx);
 
         if self.quit_event.is_some() || self.worker.is_some() {
             return;
@@ -369,6 +368,7 @@ impl Module for Agents {
             return;
         };
         match *m {
+            AgentMsg::Initial(snap) => self.apply_snapshot(snap, true, cx),
             AgentMsg::Snapshot(snap) => self.apply_snapshot(snap, false, cx),
         }
     }
@@ -832,7 +832,9 @@ fn watch_worker(brain_dir: PathBuf, claude_dir: PathBuf, quit_raw: isize, bus: B
 
     let mut watches: Vec<HANDLE> = [&brain_dir, &claude_dir].into_iter().filter_map(|p| open_watch(p)).collect();
 
-    loop {
+    let initial = HubSnapshot { antigravity: scan_antigravity(&brain_dir), claude: scan_claude(&claude_dir) };
+    bus.to_module(ID, AgentMsg::Initial(initial));
+    while !watches.is_empty() {
         let mut handles: Vec<HANDLE> = Vec::with_capacity(1 + watches.len());
         handles.push(quit_ev);
         handles.extend(watches.iter().copied());

@@ -1,11 +1,10 @@
 [package]
 name = "dynamic-notch"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "A MacBook-style dynamic notch / desktop island for Windows"
 license = "MIT"
-repository = "https://github.com/eigenes/DynamicNotch"
-homepage = "https://eigenes.github.io/DynamicNotch/"
+repository = "https://github.com/ritheshh-cmyk/DynamicNotch"
 readme = "README.md"
 keywords = ["windows", "notch", "dynamic-island", "desktop", "widget"]
 categories = ["gui"]
@@ -30,13 +29,19 @@ features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_GenericAttributeProfile",
     "Devices_Enumeration",
+    "Devices_Radios",
+    "Devices_Power",
+    "System_Power",
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
     "Graphics",
     "Graphics_DirectX",
+    "Graphics_Effects",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Media",
     "Media_Control",
+    "Networking_Connectivity",
     "Storage_Streams",
     "System",
     "UI",
@@ -76,6 +81,7 @@ features = [
     "Win32_System_Performance",
     "Win32_System_Ole",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",

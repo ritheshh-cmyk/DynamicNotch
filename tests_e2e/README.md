@@ -45,3 +45,22 @@ C:\Users\rithesh\AppData\Local\Programs\Python\Python314\python.exe tests_e2e\ru
 ## Desktop Safety Guard
 
 Before spawning any test GUI instance or sending `WM_COPYDATA`, `harness.py` probes `OpenMutexW("Local\\DynamicNotch.SingleInstance")` and `FindWindowW("DynamicNotch.Window", None)`. If a live desktop session owns the mutex, live-spawn tests raise `unittest.SkipTest` unless `--require-live` is set, preventing accidental disruption of the user's running notch.
+
+## Isolated smoke tests with a running desktop notch
+
+Use a current release build with Python 3.14. These three suites target a separate window class and mutex. The test process skips global shortcut registration, raw input, clipboard listening and changes to startup. The harness checks the binary for support before launching. Use a separate PowerShell session for these tests and keep the normal live-instance guard for the other suites.
+
+```powershell
+$env:DN_E2E_EXE = (Resolve-Path .\target\release\dynamic-notch.exe).Path
+$env:DN_E2E_SIDECAR = '1'
+python -m unittest discover -s tests_e2e -p test_pin.py -v
+python -m unittest discover -s tests_e2e -p test_setup.py -v
+python -m unittest discover -s tests_e2e -p test_release.py -v
+```
+
+To measure resource usage, install `psutil` in your test environment and keep the same environment variables. Each cycle opens five pages. The optional final sample gives temporary workers time to exit. Compare like-for-like runs on the same PC with the same display scale.
+
+```powershell
+python tests_e2e/profile_dashboard.py --lightweight --cycles 20 --delay 0.26 --settle 60
+python tests_e2e/profile_dashboard.py --ultra-light --cycles 20 --delay 0.26 --settle 60
+```

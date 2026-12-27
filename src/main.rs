@@ -17,6 +17,7 @@ mod sys;
 mod tray;
 mod ui;
 mod util;
+mod widgets;
 mod window;
 
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
@@ -59,6 +60,7 @@ fn main() {
         let _ = RoInitialize(RO_INIT_SINGLETHREADED);
     }
 
+    let first_run = args.is_empty() && !config::config_path().exists();
     let cfg = match config::load() {
         LoadResult::Ok(c) => c,
         LoadResult::Invalid(e) => {
@@ -67,7 +69,7 @@ fn main() {
         }
     };
 
-    if let Err(e) = run(cfg, args) {
+    if let Err(e) = run(cfg, if first_run { vec!["welcome".into()] } else { args }) {
         log!("fatal: {e}");
         let msg = util::wide(&format!("Dynamic Notch failed to start:\n\n{e}"));
         unsafe {
@@ -82,7 +84,7 @@ fn main() {
 }
 
 fn run(cfg: config::Config, args: Vec<String>) -> windows::core::Result<()> {
-    let hwnd = window::create()?;
+    let hwnd = window::create(cfg.general.lightweight)?;
     let app = app::App::new(hwnd, cfg)?;
     window::APP.with(|a| *a.borrow_mut() = Some(app));
     window::with_app(|a| a.start(args.is_empty()));

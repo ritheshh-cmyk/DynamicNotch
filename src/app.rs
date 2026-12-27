@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, SetWindowRgn, HDC,
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::Power::RegisterPowerSettingNotification;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING};
@@ -46,7 +46,7 @@ use crate::window::{WM_APP_BUS, WM_APP_DRAG, WM_APP_FOREGROUND, WM_APP_FRAME, WM
 use crate::{ipc, log, sys};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
-    RID_INPUT, RIM_TYPEKEYBOARD,
+    RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD,
 };
 
 const HEADER_H: f32 = 50.0;
@@ -61,6 +61,9 @@ const HOME_HEIGHT: f32 = 144.0;
 const HOME_HEIGHT_TALL: f32 = 176.0;
 const HOME_TILES: usize = 4;
 /// Quiet time before GPU caches are released.
+// Preserve timers, downloads, clipboard history and ongoing AI / voice work
+// across hide. Watchers that only drive visible UI can sleep until restore.
+const PAUSABLE: &[ModuleId] = &["apps", "ports", "weather", "osd", "agents", "bluetooth", "privacy"];
 const TRIM_DELAY: Duration = Duration::from_secs(3);
 
 static NOTCH_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -162,6 +165,7 @@ pub struct App {
     bus: Bus,
     rx: Receiver<Msg>,
     modules: Vec<Box<dyn Module>>,
+    costs: Vec<crate::ui::ModuleCost>,
     started: Vec<bool>,
     /// Tick deadline each module asked for when the wake timer was last armed.
     /// `next_tick()` is relative to "now", so it must be cached to ever come due.
@@ -174,8 +178,12 @@ pub struct App {
     win_w: f32,
     win_h: f32,
     win_px: (i32, i32, i32, i32),
+    detached: bool,
+    drag_anchor: Option<(i32, i32)>,
 
     mode: Mode,
+    wallpaper: Option<Color>,
+    widgets: Vec<crate::widgets::Widget>,
     pinned: bool,
     page: ModuleId,
     peek: Option<ActivePeek>,
@@ -200,6 +208,8 @@ pub struct App {
     region_anim: Option<Rect>,
     fs_hidden: bool,
     user_hidden: bool,
+    saving: bool,
+    activity_index: usize,
     shown_once: bool,
 
     tray: Option<Tray>,
@@ -217,6 +227,7 @@ pub struct App {
     dictate_vk: u16,
     /// Watched keys currently held (raw input repeats are dropped).
     raw_down: Vec<u16>,
+    listening: (bool, bool),
     /// Files are being dragged over the notch (keeps it open).
     drag_hover: bool,
     /// Files to drag out once the window proc is outside the app borrow.
@@ -228,12 +239,17 @@ pub struct App {
     focus_mode: bool,
 }
 
+fn render_backend(hwnd: HWND, software: bool) -> Result<(Gfx, Res, Host)> {
+    let gfx = Gfx::new(software)?;
+    gfx.set_budget(software);
+    let host = Host::new(hwnd, &gfx, 64, 64)?;
+    let res = Res::new(&gfx, host.resource_target(&gfx)?)?;
+    Ok((gfx, res, host))
+}
+
 impl App {
     pub fn new(hwnd: HWND, cfg: Config) -> Result<Box<App>> {
-        let gfx = Gfx::new()?;
-        gfx.set_budget(cfg.general.lightweight);
-        let res = Res::new(&gfx)?;
-        let host = Host::new(hwnd, &gfx, 64, 64)?;
+        let (gfx, res, host) = render_backend(hwnd, cfg.general.lightweight)?;
         let shwnd = SendHwnd::new(hwnd);
         let pacer = Pacer::new(shwnd);
         let (bus, rx) = Bus::new(shwnd);
@@ -250,6 +266,7 @@ impl App {
             pacer,
             bus,
             rx,
+            costs: modules.iter().map(|m| crate::ui::ModuleCost::new(m.id())).collect(),
             modules,
             started: vec![false; n],
             tick_at: vec![None; n],
@@ -260,7 +277,11 @@ impl App {
             win_w: 0.0,
             win_h: 0.0,
             win_px: (0, 0, 0, 0),
+            detached: false,
+            drag_anchor: None,
             mode: Mode::Idle,
+            wallpaper: None,
+            widgets: Vec::new(),
             pinned: false,
             page: HOME,
             peek: None,
@@ -281,6 +302,8 @@ impl App {
             region_anim: None,
             fs_hidden: false,
             user_hidden: false,
+            saving: modules::battery::saving(),
+            activity_index: 0,
             shown_once: false,
             tray: None,
             hotkeys: Vec::new(),
@@ -295,6 +318,7 @@ impl App {
             clock_min: 99,
             dictate_vk: 0,
             raw_down: Vec::new(),
+            listening: (false, false),
             drag_hover: false,
             pending_drag: None,
             stats: (None, 0, 0, 0),
@@ -306,11 +330,11 @@ impl App {
 
     /// Second-stage init once the app is reachable from the window proc.
     pub fn start(&mut self, restore_pin: bool) {
+        self.refresh_wallpaper();
         self.place();
         self.tray = Some(Tray::new(self.hwnd));
         self.register_hotkeys();
         unsafe {
-            let _ = AddClipboardFormatListener(self.hwnd);
             let h = HANDLE(self.hwnd.0);
             let _ = RegisterPowerSettingNotification(h, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
             let _ =
@@ -326,13 +350,6 @@ impl App {
             );
             if !fg.is_invalid() {
                 self.hooks.push(fg);
-            }
-            // Keyboard raw input in the background: lock-key toggles and the
-            // release of the dictation hotkey. Nothing is blocked or recorded.
-            let rid =
-                RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: self.hwnd };
-            if let Err(e) = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32) {
-                log!("raw input unavailable: {e}");
             }
         }
         dragdrop::register_target(self.hwnd, |ev| crate::window::with_app(|a| a.on_drop_event(ev)).unwrap_or(false));
@@ -406,6 +423,33 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
+                if let Some((x, y)) = self.drag_anchor {
+                    unsafe {
+                        let mut pt = POINT::default();
+                        let mut mi =
+                            MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                        if GetCursorPos(&mut pt).is_ok() && GetMonitorInfoW(self.monitor, &mut mi).as_bool() {
+                            let w = mi.rcWork;
+                            let left = (pt.x - x).clamp(w.left, (w.right - self.win_px.2).max(w.left));
+                            let top = (pt.y - y).clamp(w.top, (w.bottom - self.win_px.3).max(w.top));
+                            if SetWindowPos(
+                                self.hwnd,
+                                None,
+                                left,
+                                top,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                            )
+                            .is_ok()
+                            {
+                                self.win_px.0 = left;
+                                self.win_px.1 = top;
+                            }
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
                 let (x, y) = self.lp_to_logical(lp);
                 self.on_mouse_move(x, y);
                 Some(LRESULT(0))
@@ -430,6 +474,17 @@ impl App {
                 let inside = self.hover_zone().contains(p.0, p.1) && !self.fs_hidden;
                 self.set_hover(inside);
                 self.input.mouse = if inside { Some(p) } else { None };
+                if inside && self.pinned && self.mode == Mode::Expanded && unsafe { GetKeyState(VK_MENU.0 as i32) } < 0
+                {
+                    self.input.down = None;
+                    self.drag_anchor = Some(((p.0 * self.scale).round() as i32, (p.1 * self.scale).round() as i32));
+                    self.detached = true;
+                    unsafe {
+                        let _ = SetCapture(self.hwnd);
+                    }
+                    self.request_frame();
+                    return Some(LRESULT(0));
+                }
                 let resizing = self.mode == Mode::Expanded
                     && (self.anim.exp.value < 0.97
                         || (self.anim.h.value - self.targets().h).abs() > 2.0
@@ -450,6 +505,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
+                self.drag_anchor = None;
                 if self.input.down.take().is_some() {
                     self.request_frame();
                     self.schedule_wake();
@@ -457,6 +513,14 @@ impl App {
                 None
             }
             WM_LBUTTONUP => {
+                if self.drag_anchor.take().is_some() {
+                    unsafe {
+                        if GetCapture() == self.hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
                 unsafe {
                     if GetCapture() == self.hwnd {
                         let _ = ReleaseCapture();
@@ -488,9 +552,29 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            WM_MBUTTONUP if self.cfg.general.gestures && self.mode == Mode::Idle => {
+                self.broadcast(SystemEvent::Command { verb: "playpause".into(), args: vec![] });
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
-                self.input.wheel += delta as f32 / 120.0;
+                if self.mode == Mode::Idle && self.cfg.general.gestures {
+                    if unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0 && self.page_available("controls") {
+                        self.broadcast(SystemEvent::Command {
+                            verb: if delta > 0 { "louder" } else { "quieter" }.into(),
+                            args: vec![],
+                        });
+                    } else if self.secondary.is_some() {
+                        self.activity_index += 1;
+                    } else if self.activity.as_ref().is_some_and(|a| a.page == Some("media")) {
+                        self.broadcast(SystemEvent::Command {
+                            verb: if delta > 0 { "next" } else { "prev" }.into(),
+                            args: vec![],
+                        });
+                    }
+                } else {
+                    self.input.wheel += delta as f32 / 120.0;
+                }
                 self.request_frame();
                 Some(LRESULT(0))
             }
@@ -526,13 +610,19 @@ impl App {
                 self.broadcast(SystemEvent::ClipboardChanged);
                 Some(LRESULT(0))
             }
+            WM_DEVICECHANGE if matches!(wp.0, 0x8000 | 0x8004 | 7) => {
+                self.broadcast(SystemEvent::DrivesChanged);
+                None
+            }
             WM_POWERBROADCAST => {
                 if matches!(wp.0, 7 | 18) {
                     // PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC
                     self.last_frame = Instant::now();
                     self.place();
                 }
+                self.saving = modules::battery::saving();
                 self.broadcast(SystemEvent::PowerChanged);
+                self.request_frame();
                 Some(LRESULT(1))
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -542,6 +632,9 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
+                if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 {
+                    self.refresh_wallpaper();
+                }
                 if wp.0 as u32 == SPI_SETWORKAREA.0 {
                     self.place();
                 }
@@ -741,7 +834,12 @@ impl App {
                                     hwnd: SendHwnd::new(self.hwnd),
                                     now: Instant::now(),
                                 };
-                                self.modules[i].on_message(payload, &mut cx);
+                                if self.cfg.general.wallpaper && payload.is::<Color>() {
+                                    self.wallpaper = payload.downcast_ref::<Color>().copied();
+                                    cx.fx.redraw = true;
+                                } else {
+                                    self.costs[i].measure(|| self.modules[i].on_message(payload, &mut cx));
+                                }
                             }
                             self.apply_effects(fx);
                         }
@@ -761,7 +859,7 @@ impl App {
             for (i, m) in self.modules.iter_mut().enumerate() {
                 if self.started[i] {
                     let mut cx = Cx { bus: &self.bus, cfg: &self.cfg, fx: &mut fx, hwnd, now };
-                    m.on_system(&ev, &mut cx);
+                    self.costs[i].measure(|| m.on_system(&ev, &mut cx));
                 }
             }
         }
@@ -774,7 +872,7 @@ impl App {
         for (s, k, v) in &fx.save_config {
             config::set_value(s, k, v);
         }
-        if saved_config {
+        if saved_config || fx.reload {
             self.reload_config();
         }
         if let Some(f) = fx.focus_mode {
@@ -788,7 +886,9 @@ impl App {
             }
         }
         for (verb, args) in fx.commands {
-            if verb == "ai" {
+            if verb == "widget" {
+                self.on_ipc(vec![verb, args.first().cloned().unwrap_or_default()]);
+            } else if verb == "ai" {
                 self.on_hotkey(Action::Ai);
             } else {
                 self.broadcast(SystemEvent::Command { verb, args });
@@ -829,14 +929,48 @@ impl App {
     // Modules
     // -----------------------------------------------------------------------
 
+    fn sync_listeners(&mut self) {
+        let enabled = !self.cfg.general.ultra_light && !crate::window::isolated();
+        let clipboard = enabled && self.cfg.modules.clipboard;
+        let raw = enabled && (self.cfg.modules.locks || self.dictate_vk != 0);
+        unsafe {
+            if clipboard != self.listening.0 {
+                let result = if clipboard {
+                    AddClipboardFormatListener(self.hwnd)
+                } else {
+                    RemoveClipboardFormatListener(self.hwnd)
+                };
+                if result.is_ok() {
+                    self.listening.0 = clipboard;
+                }
+            }
+            if raw != self.listening.1 {
+                let rid = RAWINPUTDEVICE {
+                    usUsagePage: 1,
+                    usUsage: 6,
+                    dwFlags: if raw { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+                    hwndTarget: if raw { self.hwnd } else { HWND::default() },
+                };
+                if RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok() {
+                    self.raw_down.clear();
+                    self.listening.1 = raw;
+                }
+            }
+        }
+    }
+
     fn sync_modules(&mut self) {
+        self.sync_listeners();
         let hwnd = SendHwnd::new(self.hwnd);
         let mut fx = Effects::default();
         for (i, m) in self.modules.iter_mut().enumerate() {
-            let want = self.cfg.modules.is_enabled(m.id());
+            let want = self.cfg.modules.is_enabled(m.id())
+                && (!self.cfg.general.ultra_light || config::essential(m.id()))
+                && (!(self.user_hidden || self.fs_hidden) || !PAUSABLE.contains(&m.id()));
+            self.costs[i].active.set(want);
             if want && !self.started[i] {
                 let mut cx = Cx { bus: &self.bus, cfg: &self.cfg, fx: &mut fx, hwnd, now: Instant::now() };
-                m.start(&mut cx);
+                self.costs[i].measure(|| m.start(&mut cx));
                 self.started[i] = true;
             } else if !want && self.started[i] {
                 m.stop();
@@ -846,7 +980,7 @@ impl App {
         if !self.cfg.modules.timer {
             self.focus_mode = false;
         }
-        if !self.page_available(self.page) {
+        if !self.fs_hidden && !self.page_available(self.page) {
             self.page = HOME;
             if self.pinned {
                 self.save_pin();
@@ -872,6 +1006,12 @@ impl App {
     fn refresh_activity(&mut self) {
         let mut acts: Vec<Activity> = Vec::new();
         self.indicators.clear();
+        if self.cfg.general.presentation {
+            self.activity = None;
+            self.secondary = None;
+            self.accent = Color::parse(&self.cfg.appearance.accent).unwrap_or(Color::white(0.92));
+            return;
+        }
         for (i, m) in self.modules.iter().enumerate() {
             if !self.started[i] {
                 continue;
@@ -883,18 +1023,24 @@ impl App {
         }
         // stable sort: equal priorities keep module order
         acts.sort_by_key(|a| std::cmp::Reverse(a.priority));
+        if !acts.is_empty() {
+            self.activity_index %= acts.len();
+            acts.rotate_left(self.activity_index);
+        } else {
+            self.activity_index = 0;
+        }
         let mut it = acts.into_iter();
         self.activity = it.next();
         self.secondary = it.next();
         // accent from album art if configured
-        self.accent = match Color::parse(&self.cfg.appearance.accent) {
+        self.accent = match self.wallpaper.or_else(|| Color::parse(&self.cfg.appearance.accent)) {
             Some(c) => c,
             None => self
                 .module_index("media")
                 .filter(|&i| self.started[i])
                 .and_then(|i| self.modules[i].activity())
                 .and_then(|a| match a.left {
-                    Slot::Image(img) => img.accent,
+                    Slot::Image { current, .. } => current.accent,
                     _ => None,
                 })
                 .unwrap_or(Color::white(0.92)),
@@ -911,7 +1057,7 @@ impl App {
                 if self.started[i] && self.tick_at[i].is_some_and(|t| t <= now) {
                     self.tick_at[i] = None;
                     let mut cx = Cx { bus: &self.bus, cfg: &self.cfg, fx: &mut fx, hwnd, now };
-                    m.on_tick(&mut cx);
+                    self.costs[i].measure(|| m.on_tick(&mut cx));
                     fx.redraw = true;
                 }
             }
@@ -920,7 +1066,7 @@ impl App {
         self.process_timeouts(now);
         if self.trim_at.is_some_and(|t| t <= now + Duration::from_millis(2)) {
             self.trim_at = None;
-            self.res.trim_idle();
+            self.res.trim_idle(self.mode != Mode::Expanded || self.fs_hidden);
             self.host.reset_dc(&self.gfx);
             self.gfx.trim();
         }
@@ -1024,6 +1170,15 @@ impl App {
     }
 
     fn expand_with_focus(&mut self, page: Option<ModuleId>, focus: bool) {
+        if !self.user_hidden
+            && !self.fs_hidden
+            && !self.cfg.general.ultra_light
+            && PAUSABLE
+                .iter()
+                .any(|id| self.cfg.modules.is_enabled(id) && self.module_index(id).is_some_and(|i| !self.started[i]))
+        {
+            self.sync_modules();
+        }
         let target = page.filter(|p| self.page_available(p)).unwrap_or_else(|| {
             if self.mode == Mode::Expanded {
                 self.page
@@ -1083,6 +1238,9 @@ impl App {
             return;
         }
         self.pinned = pinned;
+        if !pinned && self.detached {
+            self.place();
+        }
         self.save_pin();
         self.leave_since = None;
         self.auto_close = (!pinned && !self.hovering).then(|| Instant::now() + Duration::from_secs(8));
@@ -1122,7 +1280,10 @@ impl App {
     }
 
     fn push_peek(&mut self, p: Peek) {
-        if self.user_hidden || self.fs_hidden {
+        if self.cfg.general.presentation || self.user_hidden || self.fs_hidden {
+            return;
+        }
+        if self.cfg.general.quiet_hours && !p.urgent && !(7..22).contains(&unsafe { GetLocalTime() }.wHour) {
             return;
         }
         if self.focus_mode && !p.urgent {
@@ -1222,6 +1383,7 @@ impl App {
     }
 
     fn quit(&mut self) {
+        self.broadcast(SystemEvent::Exiting);
         self.shutdown();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -1236,6 +1398,9 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn top_offset(&self) -> f32 {
+        if self.detached {
+            return 8.0;
+        }
         if self.cfg.appearance.floating {
             self.cfg.appearance.top_offset.clamp(0.0, 48.0)
         } else {
@@ -1356,7 +1521,7 @@ impl App {
         {
             let mut cx =
                 Cx { bus: &self.bus, cfg: &self.cfg, fx: &mut fx, hwnd: SendHwnd::new(self.hwnd), now: Instant::now() };
-            self.modules[i].on_key(k, &mut cx);
+            self.costs[i].measure(|| self.modules[i].on_key(k, &mut cx));
         }
         fx.redraw = true;
         self.apply_effects(fx);
@@ -1365,6 +1530,11 @@ impl App {
 
     fn on_hotkey(&mut self, a: Action) {
         match a {
+            Action::Selection => {
+                if self.page_available("ai") {
+                    self.broadcast(SystemEvent::Command { verb: "selection-draft".into(), args: vec![] });
+                }
+            }
             Action::Pin => {
                 self.user_hidden = false;
                 if self.mode != Mode::Expanded {
@@ -1409,14 +1579,95 @@ impl App {
         }
     }
 
+    pub fn widget_input(&mut self, hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+        let result = self.widgets.iter_mut().find(|w| w.matches(hwnd))?.mouse(msg, lp);
+        if result.is_some() && msg != WM_NCHITTEST {
+            self.request_frame();
+        }
+        result
+    }
+    pub fn close_widget(&mut self, hwnd: HWND) {
+        self.widgets.retain(|w| !w.matches(hwnd));
+        self.request_frame();
+    }
+    fn update_widgets(&mut self, now: Instant) -> Effects {
+        let mut fx = Effects::default();
+        let visible = !(self.fs_hidden || self.user_hidden || self.cfg.general.presentation);
+        let ap = &self.cfg.appearance;
+        let low = self.cfg.general.lightweight
+            || ap.reduced_motion
+            || !self.cfg.media.visualizer
+            || (self.cfg.general.battery_saver && self.saving);
+        if let Some(i) = self.module_index("media") {
+            self.modules[i].music_window(visible && self.widgets.iter().any(|w| w.page == "media"), low);
+        }
+        self.widgets.retain_mut(|w| {
+            let Some((module, _)) =
+                self.modules.iter_mut().zip(&self.started).find(|(m, active)| **active && m.id() == w.page)
+            else {
+                return false;
+            };
+            if w.page == "media" && visible {
+                let skin = module.player_skin(now, ap.reduced_motion).unwrap_or_default();
+                let blur = ap.blur && !self.cfg.general.lightweight && !(self.cfg.general.battery_saver && self.saving);
+                let result = w.paint(&self.gfx, skin, blur, ap, |p, input, r| {
+                    let mut ui = Ui {
+                        p,
+                        input,
+                        fx: &mut fx,
+                        cfg: &self.cfg,
+                        bus: &self.bus,
+                        costs: &self.costs,
+                        now,
+                        accent: skin.accent,
+                        hot: false,
+                        interactive: true,
+                        display: self.display,
+                        keyboard: false,
+                    };
+                    module.draw_widget(&mut ui, r);
+                });
+                if let Err(e) = result {
+                    log!("widget unavailable: {e}");
+                    return false;
+                }
+            }
+            w.update(if visible && w.page != "media" { module.widget_text() } else { String::new() }, visible);
+            true
+        });
+        fx
+    }
     pub fn on_ipc(&mut self, args: Vec<String>) {
         let Some(verb) = args.first().map(|s| s.to_ascii_lowercase()) else {
             self.expand(None);
             return;
         };
         let rest: Vec<String> = args[1..].to_vec();
-        log!("ipc: {verb} {rest:?}");
+        if matches!(verb.as_str(), "pin" | "expand" | "open" | "show") {
+            log!("ipc: {verb} {rest:?}");
+        } else {
+            log!("ipc: {verb}");
+        }
         match verb.as_str() {
+            "widget" => {
+                if let Some(i) = crate::widgets::PAGES.iter().position(|p| rest.first().is_some_and(|s| s == p)) {
+                    let page = crate::widgets::PAGES[i];
+                    if let Some(pos) = self.widgets.iter().position(|w| w.page == page) {
+                        self.widgets.remove(pos);
+                    } else if self.page_available(page) {
+                        match crate::widgets::Widget::open(i, self.scale, self.gfx.gpu.is_none()) {
+                            Ok(w) => self.widgets.push(w),
+                            Err(e) => log!("widget unavailable: {e}"),
+                        }
+                    }
+                    self.request_frame();
+                }
+            }
+            "welcome" => {
+                self.expand(Some("settings"));
+                self.broadcast(SystemEvent::Command { verb: "welcome".into(), args: vec![] });
+                self.auto_close = None;
+            }
             "toggle" => self.toggle(),
             "unpin" => {
                 if self.pinned {
@@ -1508,7 +1759,7 @@ impl App {
             monitor_count: monitors().len(),
             monitor: self.cfg.general.monitor.clone(),
             autostart: self.cfg.general.start_with_windows,
-            blur: self.cfg.appearance.blur,
+            material: self.cfg.appearance.material(),
             hover: self.cfg.general.expand_on_hover,
             hide_fullscreen: self.cfg.general.hide_in_fullscreen,
         }
@@ -1528,7 +1779,7 @@ impl App {
                     self.peek_queue.clear();
                     self.mode = Mode::Idle;
                 }
-                self.request_frame();
+                self.sync_modules();
             }
             tray::CMD_MON_PRIMARY => config::set_value("general", "monitor", "\"primary\""),
             tray::CMD_MON_ACTIVE => config::set_value("general", "monitor", "\"active\""),
@@ -1546,7 +1797,13 @@ impl App {
             tray::CMD_AUTOSTART => {
                 config::set_value("general", "start_with_windows", &b(!self.cfg.general.start_with_windows))
             }
-            tray::CMD_BLUR => config::set_value("appearance", "blur", &b(!self.cfg.appearance.blur)),
+            id if (tray::CMD_SURFACE..tray::CMD_SURFACE + config::Material::OPTIONS.len() as u32).contains(&id) => {
+                let material = config::Material::OPTIONS[(id - tray::CMD_SURFACE) as usize].0;
+                for (section, key, value) in self.cfg.appearance.material_changes(material) {
+                    config::set_value(&section, &key, &value);
+                }
+                self.reload_config();
+            }
             tray::CMD_HOVER => config::set_value("general", "expand_on_hover", &b(!self.cfg.general.expand_on_hover)),
             tray::CMD_FULLSCREEN => {
                 config::set_value("general", "hide_in_fullscreen", &b(!self.cfg.general.hide_in_fullscreen))
@@ -1565,12 +1822,51 @@ impl App {
         }
     }
 
+    fn refresh_wallpaper(&mut self) {
+        self.wallpaper = None;
+        if !self.cfg.general.wallpaper {
+            return;
+        }
+        let bus = self.bus.clone();
+        modules::background(move || {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+            let Ok(base) = std::env::var("APPDATA") else { return };
+            let path = std::path::Path::new(&base).join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+            if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 16 * 1024 * 1024) {
+                return;
+            }
+            let Ok(data) = std::fs::read(path) else { return };
+            unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                    return;
+                }
+                let accent = gfx::image::decode(&data, 64).and_then(|v| v.accent);
+                CoUninitialize();
+                if let Some(color) = accent {
+                    bus.to_module("settings", color);
+                }
+            }
+        });
+    }
     fn reload_config(&mut self) {
         match config::load() {
             LoadResult::Ok(c) => {
                 let autostart_changed = c.general.start_with_windows != self.cfg.general.start_with_windows;
+                let change = c.general.wallpaper != self.cfg.general.wallpaper;
                 self.cfg = c;
-                self.gfx.set_budget(self.cfg.general.lightweight);
+                if change {
+                    self.refresh_wallpaper();
+                }
+                if self.cfg.general.presentation {
+                    self.peek = None;
+                    self.peek_queue.clear();
+                    if self.mode == Mode::Peek {
+                        self.mode = Mode::Idle;
+                    }
+                }
+                if self.cfg.general.lightweight != self.gfx.gpu.is_none() {
+                    self.switch_rendering(self.cfg.general.lightweight);
+                }
                 if autostart_changed {
                     sys::set_autostart(self.cfg.general.start_with_windows);
                 }
@@ -1594,9 +1890,33 @@ impl App {
     }
 
     fn register_hotkeys(&mut self) {
-        let (ok, errors) = hotkeys::register_all(self.hwnd, &self.cfg.hotkeys);
+        if crate::window::isolated() {
+            return;
+        }
+        let mut keys = self.cfg.hotkeys.clone();
+        let enabled = |id| self.cfg.modules.is_enabled(id) && (!self.cfg.general.ultra_light || config::essential(id));
+        if !enabled("ai") {
+            keys.ai.clear();
+            keys.selection.clear();
+        }
+        if !enabled("voice") {
+            keys.dictate.clear();
+        }
+        if !enabled("notes") {
+            keys.notes.clear();
+        }
+        if !enabled("clipboard") {
+            keys.clipboard.clear();
+        }
+        if !enabled("timer") {
+            keys.timer.clear();
+        }
+        if !enabled("media") {
+            keys.play_pause.clear();
+        }
+        let (ok, errors) = hotkeys::register_all(self.hwnd, &keys);
         self.hotkeys = ok;
-        self.dictate_vk = hotkeys::parse(&self.cfg.hotkeys.dictate).map_or(0, |(_, vk)| vk as u16);
+        self.dictate_vk = hotkeys::parse(&keys.dictate).map_or(0, |(_, vk)| vk as u16);
         if !errors.is_empty() {
             log!("hotkey problems: {errors:?}");
             self.push_peek(
@@ -1613,6 +1933,14 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn place(&mut self) {
+        if self.drag_anchor.take().is_some() {
+            unsafe {
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        self.detached = false;
         let mon = self.pick_monitor();
         unsafe {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -1646,9 +1974,6 @@ impl App {
                 self.win_h = win_h;
                 self.win_px = geom;
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, top, wpx, hpx, SWP_NOACTIVATE);
-                if let Err(e) = self.host.resize(wpx, hpx) {
-                    log!("surface resize failed: {e}");
-                }
                 self.region = None;
                 self.region_anim = None;
             }
@@ -1726,9 +2051,8 @@ impl App {
         let hide = self.cfg.general.hide_in_fullscreen && unsafe { is_fullscreen_on(self.monitor, self.hwnd) };
         if hide != self.fs_hidden {
             self.fs_hidden = hide;
-            if self.pinned {
-                self.broadcast(SystemEvent::Page((!hide).then_some(self.page)));
-            } else if hide {
+            self.sync_modules();
+            if !self.pinned && hide {
                 self.collapse();
             }
             log!("fullscreen hidden = {hide}");
@@ -1800,6 +2124,10 @@ impl App {
                 if let Some(a) = &self.activity {
                     t.w = base_w + 2.0 * a.wing * base_h;
                     t.compact = true;
+                    // Keep fully opaque compact islands free of backdrop resources.
+                    if ap.collapsed_opacity < 1. && matches!(a.right, Slot::Bars { .. }) {
+                        t.glass = 1.;
+                    }
                     t.sec = self.secondary.is_some() && t.shown;
                 } else {
                     match self.cfg.general.idle_style.as_str() {
@@ -1820,7 +2148,23 @@ impl App {
                 }
             }
         }
-        if ap.floating && self.top_offset() > 0.0 {
+        match self.cfg.general.shape.as_str() {
+            "Pill" => {
+                t.r = (t.h.min(t.w) * 0.5).min(36.0);
+                t.ear = 0.0;
+            }
+            "Square" => {
+                t.r = 8.0;
+                t.ear = 0.0;
+            }
+            "Slim" if self.mode == Mode::Idle && !t.compact && !self.hovering => {
+                t.h = 6.0;
+                t.r = 3.0;
+                t.ear = 0.0;
+            }
+            _ => {}
+        }
+        if self.top_offset() > 0.0 {
             t.ear = 0.0;
         }
         t
@@ -1874,22 +2218,53 @@ impl App {
         self.last_frame = now;
         self.dirty = false;
         self.trim_at = None;
-        let shown = !(self.user_hidden || self.fs_hidden) && self.mode != Mode::Expanded;
+        let shown =
+            !(self.user_hidden || self.fs_hidden || self.cfg.general.presentation) && self.mode != Mode::Expanded;
         if PEEKS_SHOWN.swap(shown, Ordering::Relaxed) != shown {
             self.broadcast(SystemEvent::PeeksShown(shown));
         }
         self.process_timeouts(now);
+        let widget_fx = self.update_widgets(now);
+        let widget_moving = widget_fx.animate;
+        self.apply_effects(widget_fx);
         self.refresh_activity();
         self.retarget();
         let moving = self.anim.step(dt);
-        let fx = self.render(now);
+        let economy = self.cfg.general.lightweight || (self.cfg.general.battery_saver && self.saving);
+        self.pacer.limit(if self.cfg.general.ultra_light || (economy && !moving) {
+            30
+        } else if economy {
+            60
+        } else {
+            120
+        });
+        let hidden = (self.fs_hidden || self.user_hidden) && self.anim.shown.value <= 0.001;
+        // Keep the full window geometry for hit testing but only allocate
+        // the visible rows of each swap-chain buffer once collapsed.
+        let (width, height) = if hidden {
+            (1, 1)
+        } else if self.mode != Mode::Expanded && self.anim.exp.value < 0.001 && self.body_rect().bottom() <= 128. {
+            (self.win_px.2, ((132. * self.scale).ceil() as i32).min(self.win_px.3))
+        } else {
+            (self.win_px.2, self.win_px.3)
+        };
+        if let Err(e) = self.host.resize(width.max(1), height.max(1)) {
+            log!("surface resize failed: {e}");
+        }
+        let fx = if hidden {
+            self.host.set_backdrop(Rect::default(), 0., 0., false, false);
+            self.host.visualizer(None);
+            Effects::default()
+        } else {
+            self.render(now)
+        };
         let stats_visible = fx.stats_visible && !self.fs_hidden && self.mode == Mode::Expanded && self.page == HOME;
         if let Some(i) = self.module_index("stats") {
             if self.started[i] {
                 self.modules[i].set_card_visible(stats_visible, &self.bus, self.cfg.general.lightweight);
             }
         }
-        let animate = fx.animate;
+        let animate = fx.animate || widget_moving;
         self.apply_effects(fx);
         self.update_region(!moving);
         self.input.click = None;
@@ -1931,7 +2306,7 @@ impl App {
 
     fn update_region(&mut self, settled: bool) {
         let y_off = self.top_offset();
-        let floating = self.cfg.appearance.floating && y_off > 0.0;
+        let floating = y_off > 0.0;
         let ear = if floating { 0.0 } else { self.anim.ear.target.max(self.anim.ear.value) };
         let t = self.targets();
         let shown = t.shown;
@@ -1944,7 +2319,7 @@ impl App {
         }
         let strip_w = self.cfg.appearance.notch_width;
         let strip = Rect::new(self.win_w * 0.5 - strip_w * 0.5, y_off, strip_w, 5.0);
-        let want = if self.fs_hidden {
+        let want = if self.fs_hidden || (self.user_hidden && settled) {
             None
         } else if settled {
             self.region_anim = None;
@@ -1992,13 +2367,31 @@ impl App {
         let body = self.body_rect();
         let scale = self.scale;
         let mut ap = self.cfg.appearance.clone();
-        if self.cfg.general.lightweight {
+        let liquid = ap.material() == config::Material::Liquid;
+        if self.cfg.general.auto_theme {
+            ap.theme = if (7..19).contains(&unsafe { GetLocalTime() }.wHour) { "frosted" } else { "midnight" }.into();
+        }
+        if self.cfg.general.lightweight || (self.cfg.general.battery_saver && self.saving) {
             ap.shadow = false;
             ap.glow = false;
             ap.blur = false;
         }
-        let floating = ap.floating && self.top_offset() > 0.0;
+        ap.blur &= self.gfx.gpu.is_some();
+        let floating = self.top_offset() > 0.0;
         let a_glass = self.anim.glass.value;
+        let media_active = (self.mode == Mode::Expanded && self.page == "media")
+            || (self.mode == Mode::Idle
+                && self.activity.as_ref().is_some_and(|a| matches!(a.right, Slot::Bars { .. })));
+        let skin = if media_active {
+            self.module_index("media")
+                .filter(|&i| self.started[i])
+                .and_then(|i| self.modules[i].player_skin(now, ap.reduced_motion))
+        } else {
+            None
+        };
+        if skin.is_some_and(|s| s.blend < 1.) {
+            fx.animate = true;
+        }
         let a_r = self.anim.r.value;
         let a_ear = self.anim.ear.value;
         let a_compact = self.anim.compact.value;
@@ -2007,10 +2400,24 @@ impl App {
         let target_h = self.targets().h;
         let bubble = self.bubble_rect();
         let secondary = self.secondary.clone();
+        let hover_top = self.top_offset();
         let mut bars: Option<(Rect, Color, bool)> = None;
         {
             let mut p = Painter::new(dc.clone(), &self.gfx, &mut self.res, scale, off.x as f32, off.y as f32);
             p.clear();
+            // A fully transparent layered pixel does not receive hover input.
+            // Retain the existing 5 DIP activation strip in hidden idle style.
+            if self.gfx.gpu.is_none()
+                && !self.fs_hidden
+                && !self.user_hidden
+                && self.mode == Mode::Idle
+                && self.anim.shown.value < 0.01
+            {
+                p.fill_rect(
+                    Rect::new((self.win_w - ap.notch_width) * 0.5, hover_top, ap.notch_width, 5.),
+                    Color::black(1. / 255.),
+                );
+            }
             if body.bottom() > 0.25 {
                 // shadow
                 if ap.shadow && a_glass > 0.01 {
@@ -2027,14 +2434,18 @@ impl App {
                 if sec_v > 0.01 {
                     if let Some(sa) = secondary {
                         let br = bubble;
-                        let sec_col = palette::theme_bg(&ap.theme, ap.collapsed_opacity);
+                        let sec_col = palette::theme_bg(&ap.theme, if liquid { 0.88 } else { ap.collapsed_opacity });
                         if floating {
                             p.fill_rounded(br, br.w * 0.5, sec_col);
                         } else if let Some(g) = gfx::notch_path(&p, br, br.w * 0.5, a_ear.min(6.0)) {
                             p.fill_geometry(&g, sec_col);
                         }
+                        if liquid {
+                            p.liquid_rim(br, br.w * 0.5, floating, self.accent, None);
+                        }
                         let input = self.input.clone();
                         let mut ui = Ui {
+                            costs: &self.costs,
                             display: self.display,
                             p: &mut p,
                             input: &input,
@@ -2054,22 +2465,56 @@ impl App {
                         ui.p.alpha = 1.0;
                     }
                 }
-                let opaque = if ap.blur { ap.expanded_opacity } else { ap.expanded_opacity.max(0.95) };
+                // Desktop text underneath an unblurred panel competes with its labels.
+                let opaque = if ap.blur { ap.expanded_opacity } else { 1.0 };
                 let bg_alpha = lerp(ap.collapsed_opacity, opaque, a_glass);
-                let bg_color = palette::theme_bg(&ap.theme, bg_alpha);
+                let tint = skin.map_or_else(|| palette::theme_bg(&ap.theme, 1.), |s| s.tint);
+                let bg_color = if liquid {
+                    gfx::liquid_surface(tint, lerp(ap.collapsed_opacity, ap.expanded_opacity, a_exp), ap.blur)
+                } else if let Some(s) = skin {
+                    s.surface(ap.blur, ap.expanded_opacity).with_a(if ap.blur {
+                        lerp(ap.collapsed_opacity, s.surface(true, ap.expanded_opacity).a, a_exp)
+                    } else {
+                        1.
+                    })
+                } else {
+                    palette::theme_bg(&ap.theme, bg_alpha)
+                };
                 if floating {
                     p.fill_rounded(body, a_r, bg_color);
                 } else if let Some(g) = gfx::notch_path(&p, body, a_r, a_ear) {
                     p.fill_geometry(&g, bg_color);
                 }
+                if liquid {
+                    p.liquid_rim(
+                        body,
+                        a_r,
+                        floating,
+                        tint,
+                        if ap.blur && !ap.reduced_motion { self.input.mouse } else { None },
+                    );
+                } else if let Some(s) = skin {
+                    s.rim(&p, body, a_r, floating, a_exp.max(a_compact * 0.55));
+                }
+                if skin.is_none() {
+                    if let Some(color) = Color::parse(&self.cfg.general.gradient) {
+                        p.tint(body, a_r, self.accent.with_a(0.21), color.with_a(0.18));
+                    } else if let Some(color) = self.wallpaper {
+                        p.tint(body, a_r, color.with_a(0.20), color.with_a(0.035));
+                    }
+                }
+                let accent = skin.map_or(self.accent, |s| s.accent);
+                if self.cfg.general.border {
+                    p.stroke_rounded(body.inset(0.5), a_r, 1.0, accent.with_a(0.55));
+                }
                 if ap.glow && ap.glow_opacity > 0.005 {
-                    p.stroke_rounded(body.inset(0.75), a_r, 1.5, self.accent.with_a(ap.glow_opacity));
+                    p.stroke_rounded(body.inset(0.75), a_r, 1.5, accent.with_a(ap.glow_opacity));
                 }
 
                 p.push_clip(body);
                 let input = self.input.clone();
-                let accent = self.accent;
                 let mut ui = Ui {
+                    costs: &self.costs,
                     display: self.display,
                     p: &mut p,
                     input: &input,
@@ -2143,17 +2588,23 @@ impl App {
             Some((r, c, playing)) if show_bars && a_compact > 0.01 => {
                 let s = self.scale;
                 let pr = Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
-                self.host.bars.update(pr, c, a_compact * self.anim.shown.value, playing);
+                self.host.visualizer(Some((pr, c, a_compact * self.anim.shown.value, playing)));
             }
-            _ => self.host.bars.hide(),
+            _ => self.host.visualizer(None),
         }
 
         // blur behind the notch body
         let s = self.scale;
         let bp = Rect::new(body.x * s, body.y * s, body.w * s, body.h.max(0.0) * s);
-        let blur = if ap.blur { a_glass } else { 0.0 };
-        let floating = ap.floating && self.top_offset() > 0.0;
-        self.host.set_backdrop(bp, a_r * s, blur * self.anim.shown.value, floating);
+        let blur = if !ap.blur {
+            0.
+        } else if liquid {
+            1.
+        } else {
+            a_glass
+        };
+        let floating = self.top_offset() > 0.0;
+        self.host.set_backdrop(bp, a_r * s, blur * self.anim.shown.value, floating, liquid);
 
         if self.mode == Mode::Expanded && self.page == HOME && !self.fs_hidden {
             let st = unsafe { GetLocalTime() };
@@ -2162,11 +2613,29 @@ impl App {
         fx
     }
 
+    fn switch_rendering(&mut self, software: bool) {
+        crate::window::renderer_style(self.hwnd, software);
+        match render_backend(self.hwnd, software) {
+            Ok((gfx, res, host)) => {
+                self.host = host;
+                self.res = res;
+                self.gfx = gfx;
+                self.region = None;
+            }
+            Err(e) => {
+                crate::window::renderer_style(self.hwnd, !software);
+                log!("renderer change failed: {e}");
+            }
+        }
+    }
     fn recover_device(&mut self) {
+        for w in &mut self.widgets {
+            w.invalidate();
+        }
         if self.gfx.recreate_devices().is_ok() {
             self.gfx.set_budget(self.cfg.general.lightweight);
-            let _ = self.host.set_rendering_device(&self.gfx);
-            if let Ok(r) = Res::new(&self.gfx) {
+            let _ = self.host.set_rendering_device(self.hwnd, &self.gfx);
+            if let Ok(r) = self.host.resource_target(&self.gfx).and_then(|target| Res::new(&self.gfx, target)) {
                 self.res = r;
             }
         }
@@ -2199,6 +2668,11 @@ fn draw_compact(
         draw_slot(ui, &a.left, lr, lw, true, bars);
         draw_slot(ui, &a.right, rr, rw, false, bars);
         right_edge = body.right() - wing - 4.0;
+        if let Slot::Bars { title, .. } = &a.right {
+            let dots = indicators.iter().filter(|i| i.dot).count() as f32;
+            let label = Rect::new(lr.right() + 10., body.y, (right_edge - dots * 10. - lr.right() - 17.).max(1.), h);
+            ui.p.text(title, label, &TextStyle::new((base_h * 0.39).clamp(10., 14.), palette::TEXT).medium());
+        }
     }
     // privacy dots (mic / camera)
     let mut x = right_edge;
@@ -2211,16 +2685,32 @@ fn draw_compact(
 fn draw_slot(ui: &mut Ui, slot: &Slot, sq: Rect, wing: Rect, left: bool, bars: &mut Option<(Rect, Color, bool)>) {
     match slot {
         Slot::Empty => {}
-        Slot::Image(img) => ui.p.image(img, sq, sq.w * 0.26, 1.0),
+        Slot::Image { current, outgoing, blend } => {
+            if let Some(prev) = outgoing {
+                ui.p.image(prev, sq, sq.w * 0.26, 1.);
+            }
+            ui.p.image(current, sq, sq.w * 0.26, *blend);
+        }
         Slot::Icon(ic, c) => ui.p.icon(*ic, sq.inset(sq.w * 0.06), *c),
         Slot::Text(s, c) => {
             let st = TextStyle::new((sq.h * 0.62).clamp(11.0, 15.0), *c).semibold().display();
             let st = if left { st } else { st.right() };
             ui.p.text(s, wing, &st);
         }
-        Slot::Bars { color, playing } => {
+        Slot::Bars { playing, .. } => {
             let r = Rect::new(sq.x + sq.w * 0.12, sq.y + sq.h * 0.18, sq.w * 0.76, sq.h * 0.64);
-            *bars = Some((r, *color, *playing));
+            if ui.cfg.general.lightweight || ui.cfg.appearance.reduced_motion || !ui.cfg.media.visualizer || !playing {
+                for (i, h) in [0.35, 0.75, 0.98, 0.52, 0.33].iter().enumerate() {
+                    let ht = r.h * h;
+                    ui.p.fill_rounded(
+                        Rect::centered(r.x + (i as f32 + 0.5) * r.w / 5., r.cy(), r.w / 8., ht),
+                        1.,
+                        ui.accent,
+                    );
+                }
+            } else {
+                *bars = Some((r, ui.accent, *playing));
+            }
         }
         Slot::Ring(progress, c) => {
             let cx = sq.cx();
@@ -2331,6 +2821,27 @@ fn draw_peek(ui: &mut Ui, body: Rect, pk: &Peek) {
 
 #[allow(clippy::too_many_arguments)]
 const SHORTCUTS: &[ModuleId] = &[HOME, "media", "timer", "notes", "clipboard", "ai", "controls"];
+pub(crate) fn nav_order(cfg: &config::General) -> Vec<ModuleId> {
+    let preset: &[ModuleId] = match cfg.layout.as_str() {
+        "Music" => &[HOME, "media", "controls", "timer"],
+        "Work" => &[HOME, "notes", "timer", "clipboard", "shelf", "tools", "ai"],
+        "Code" => &[HOME, "ports", "agents", "ai", "tools", "network", "notes"],
+        "Gaming" => &[HOME, "controls", "media", "network", "timer"],
+        "Minimal" => &[HOME, "timer", "media"],
+        _ => SHORTCUTS,
+    };
+    if cfg.favorites.is_empty() {
+        return preset.to_vec();
+    }
+    let mut out = vec![HOME];
+    for id in &cfg.favorites {
+        let p = leak_page(id);
+        if !out.contains(&p) && p != "settings" {
+            out.push(p);
+        }
+    }
+    out
+}
 const PAGE_GROUPS: [(&str, Color, [ModuleId; 5]); 3] = [
     ("PRODUCTIVITY", palette::TEAL, ["timer", "notes", "clipboard", "voice", "tools"]),
     ("LIBRARY", palette::PURPLE, ["media", "downloads", "shelf", "notifications", "apps"]),
@@ -2391,8 +2902,15 @@ fn draw_expanded(
             .find(|(m, on)| **on && m.id() == id && m.has_page())
             .map(|(m, _)| (m.icon(), m.title()))
     };
+    let tab_accent = if page == "media" { ui.accent } else { palette::TEAL };
     let style = |active: bool| ButtonStyle {
-        fg: if active { palette::TEXT } else { Color::white(0.7) },
+        fg: if active && page == "media" {
+            tab_accent
+        } else if active {
+            palette::TEXT
+        } else {
+            Color::white(0.7)
+        },
         bg: Color::white(if active { 0.15 } else { 0.0 }),
         hover_bg: Color::white(if active { 0.2 } else { 0.09 }),
         radius: 10.0,
@@ -2403,7 +2921,7 @@ fn draw_expanded(
         hovered_tab = Some((if pinned { "Unpin" } else { "Keep open" }, pin));
     }
     let pin_style = if pinned {
-        ButtonStyle::filled(palette::TEAL.with_a(0.18)).fg(palette::TEAL).radius(10.0).scale(0.68)
+        ButtonStyle::filled(tab_accent.with_a(0.18)).fg(tab_accent).radius(10.0).scale(0.68)
     } else {
         style(false)
     };
@@ -2422,7 +2940,9 @@ fn draw_expanded(
         rx -= 38.0;
     }
     let limit = if full.w < 510.0 { 5 } else { SHORTCUTS.len() };
-    for &id in &SHORTCUTS[..limit] {
+    let shortcuts = nav_order(&ui.cfg.general);
+    let shown: Vec<_> = shortcuts.into_iter().filter(|&id| id == HOME || lookup(id).is_some()).take(limit).collect();
+    for &id in &shown {
         let (icon, title) = if id == HOME {
             (Icon::Home, "Home")
         } else if let Some(tab) = lookup(id) {
@@ -2439,7 +2959,7 @@ fn draw_expanded(
         }
         x += 34.0;
     }
-    let other = !SHORTCUTS[..limit].contains(&page) && page != "settings";
+    let other = !shown.contains(&page) && page != "settings";
     let label = if other { lookup(page).map_or("All", |(_, title)| title) } else { "All" };
     let (tw, _) = ui.p.measure(label, &TextStyle::new(12.6, palette::TEXT).medium());
     let all = Rect::new(x + 4.0, hy_ind, (tw + 42.0).max(62.0), 30.0);
@@ -2500,7 +3020,7 @@ fn draw_expanded(
     } else if page == HOME {
         draw_home(ui, content, modules, started);
     } else if let Some(i) = modules.iter().position(|m| m.id() == page) {
-        modules[i].draw_page(ui, content);
+        ui.costs[i].measure(|| modules[i].draw_page(ui, content));
     }
 
     if let Some((ref title, tr)) = tooltip {
@@ -2516,6 +3036,10 @@ fn draw_expanded(
 }
 
 fn draw_home(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>], started: &[bool]) {
+    if ui.cfg.general.presentation {
+        draw_clock_card(ui, r);
+        return;
+    }
     let large = (0..modules.len()).find(|&i| started[i] && modules[i].card() == Some(CardSize::Large));
     let smalls: Vec<usize> = ui
         .cfg
@@ -2532,7 +3056,7 @@ fn draw_home(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>], started: &[b
         r.split_left((r.w * 0.58).round().min(r.w - 206.0), 12.0)
     };
     match large {
-        Some(i) => modules[i].draw_card(ui, left),
+        Some(i) => ui.costs[i].measure(|| modules[i].draw_card(ui, left)),
         None => draw_clock_card(ui, left),
     }
     if !smalls.is_empty() {
@@ -2541,7 +3065,7 @@ fn draw_home(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>], started: &[b
         let ch = (right.h - gap * (n - 1.0)) / n;
         for (k, &i) in smalls.iter().enumerate() {
             let cr = Rect::new(right.x, right.y + k as f32 * (ch + gap), right.w, ch);
-            modules[i].draw_card(ui, cr);
+            ui.costs[i].measure(|| modules[i].draw_card(ui, cr));
         }
     }
 }
@@ -2568,7 +3092,10 @@ fn draw_clock_card(ui: &mut Ui, r: Rect) {
     );
     ui.p.text(&date, Rect::new(inner.x, inner.y + 52.0, inner.w, 20.0), &TextStyle::new(13.0, palette::TEXT_DIM));
     let hint = Rect::new(inner.x, inner.bottom() - 20.0, inner.w, 20.0);
-    if ui.cfg.modules.weather {
+    if ui.cfg.general.presentation {
+        return;
+    }
+    if ui.cfg.modules.weather && !ui.cfg.general.ultra_light {
         if let Some(w_str) = modules::weather::current_summary() {
             ui.p.icon(Icon::Brightness, Rect::new(hint.x, hint.y + 2.0, 16.0, 16.0), palette::YELLOW);
             ui.p.text(

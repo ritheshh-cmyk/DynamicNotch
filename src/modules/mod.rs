@@ -51,12 +51,16 @@ pub type ModuleId = &'static str;
 #[derive(Clone, Debug)]
 pub enum Slot {
     Empty,
-    Image(ImageData),
+    Image {
+        current: ImageData,
+        outgoing: Option<ImageData>,
+        blend: f32,
+    },
     Icon(Icon, Color),
     Text(String, Color),
     /// Audio visualizer (animated by the compositor).
     Bars {
-        color: Color,
+        title: String,
         playing: bool,
     },
     /// Circular progress 0..1 (None = indeterminate spinner).
@@ -200,6 +204,7 @@ pub enum CardSize {
 #[derive(Default)]
 pub struct Effects {
     pub stats_visible: bool,
+    pub reload: bool,
     pub peeks: Vec<Peek>,
     pub open_page: Option<ModuleId>,
     pub expand: bool,
@@ -237,8 +242,10 @@ pub struct Cx<'a> {
 /// Events the shell forwards to every module.
 #[derive(Clone, Debug)]
 pub enum SystemEvent {
+    Exiting,
     ClipboardChanged,
     PowerChanged,
+    DrivesChanged,
     ConfigReloaded,
     /// The expanded notch opened/closed.
     Expanded(bool),
@@ -291,6 +298,14 @@ pub enum Key {
 
 #[allow(unused_variables)]
 pub trait Module {
+    fn player_skin(&self, now: Instant, reduced: bool) -> Option<media::Skin> {
+        None
+    }
+    fn music_window(&mut self, visible: bool, low: bool) {}
+    fn draw_widget(&mut self, ui: &mut Ui, r: Rect) {}
+    fn widget_text(&self) -> String {
+        String::new()
+    }
     fn id(&self) -> ModuleId;
     fn title(&self) -> &str;
     fn icon(&self) -> Icon;
@@ -434,4 +449,47 @@ fn thumbnail_job(job: impl FnOnce() + Send + 'static) {
     if result.is_err() {
         *slot = None;
     }
+}
+
+/// Serialize short, optional jobs and let the worker retire when idle.
+pub fn background(job: impl FnOnce() + Send + 'static) -> bool {
+    use std::sync::{
+        mpsc::{sync_channel, SyncSender, TrySendError},
+        Mutex,
+    };
+    type Work = Box<dyn FnOnce() + Send>;
+    static POOL: Mutex<Option<SyncSender<Work>>> = Mutex::new(None);
+    let Ok(mut pool) = POOL.lock() else { return false };
+    let mut work: Work = Box::new(job);
+    if let Some(tx) = pool.as_ref() {
+        match tx.try_send(work) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(_)) => return false,
+            Err(TrySendError::Disconnected(w)) => work = w,
+        }
+    }
+    let (tx, rx) = sync_channel::<Work>(6);
+    let ok = std::thread::Builder::new()
+        .name("on-demand".into())
+        .spawn(move || {
+            work();
+            loop {
+                if let Ok(next) = rx.recv_timeout(Duration::from_secs(2)) {
+                    next();
+                    continue;
+                }
+                // Serialize retirement with enqueue so no accepted job is stranded.
+                let Ok(mut lock) = POOL.lock() else { break };
+                if let Ok(next) = rx.try_recv() {
+                    drop(lock);
+                    next();
+                } else {
+                    *lock = None;
+                    break;
+                }
+            }
+        })
+        .is_ok();
+    *pool = ok.then_some(tx);
+    ok
 }

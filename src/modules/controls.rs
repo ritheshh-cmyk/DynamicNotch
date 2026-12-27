@@ -36,7 +36,10 @@ const PERSONALIZE_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion
 const PKEY_FRIENDLY_NAME: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
 
+mod devices;
+mod hardware;
 pub struct Controls {
+    devices: devices::Devices,
     keep_awake: bool,
     mic_muted: bool,
     out_muted: bool,
@@ -53,6 +56,7 @@ pub struct Controls {
 impl Controls {
     pub fn new() -> Self {
         Self {
+            devices: Default::default(),
             keep_awake: false,
             mic_muted: false,
             out_muted: false,
@@ -97,21 +101,18 @@ impl Controls {
             return;
         }
         let bus = cx.bus.clone();
-        self.brightness_pending = std::thread::Builder::new()
-            .name("read-brightness".into())
-            .spawn(move || {
-                let level = unsafe {
-                    if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                        let value = get_wmi_brightness();
-                        CoUninitialize();
-                        value
-                    } else {
-                        None
-                    }
-                };
-                bus.to_module(ID, level);
-            })
-            .is_ok();
+        self.brightness_pending = crate::modules::background(move || {
+            let level = unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                    let value = get_wmi_brightness();
+                    CoUninitialize();
+                    value
+                } else {
+                    None
+                }
+            };
+            bus.to_module(ID, level);
+        });
     }
 
     fn sync_audio_throttled(&mut self) {
@@ -192,7 +193,7 @@ fn get_endpoint_state(capture: bool) -> Option<(bool, f32, String)> {
     }
 }
 
-unsafe fn read_device_name(dev: &IMMDevice) -> String {
+pub(crate) unsafe fn read_device_name(dev: &IMMDevice) -> String {
     let Ok(store) = dev.OpenPropertyStore(STGM_READ) else { return String::new() };
     let Ok(mut pv) = store.GetValue(&PKEY_FRIENDLY_NAME) else { return String::new() };
     let inner = &pv.Anonymous.Anonymous;
@@ -235,9 +236,12 @@ fn set_endpoint_level(capture: bool, level: f32) -> bool {
 }
 
 unsafe fn connect_wmi() -> Option<IWbemServices> {
+    connect_namespace(r"ROOT\WMI")
+}
+unsafe fn connect_namespace(namespace: &str) -> Option<IWbemServices> {
     let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
     let empty = BSTR::new();
-    let svc = locator.ConnectServer(&BSTR::from("ROOT\\WMI"), &empty, &empty, &empty, 0, &empty, None).ok()?;
+    let svc = locator.ConnectServer(&BSTR::from(namespace), &empty, &empty, &empty, 0, &empty, None).ok()?;
     CoSetProxyBlanket(
         &svc,
         10,
@@ -420,13 +424,14 @@ impl Module for Controls {
     }
 
     fn start(&mut self, cx: &mut Cx) {
-        self.sync_audio();
+        self.devices.init();
         if cx.cfg.controls.keep_awake_default {
             self.set_awake(true);
         }
     }
 
     fn stop(&mut self) {
+        self.devices = Default::default();
         self.brightness_pending = false;
         if self.keep_awake {
             self.set_awake(false);
@@ -434,6 +439,11 @@ impl Module for Controls {
     }
 
     fn on_message(&mut self, msg: Box<dyn std::any::Any + Send>, cx: &mut Cx) {
+        if let Some(text) = msg.downcast_ref::<String>() {
+            self.devices.status = text.clone();
+            cx.fx.redraw = true;
+            return;
+        }
         if let Ok(level) = msg.downcast::<Option<u8>>() {
             self.brightness_pending = false;
             self.brightness = *level;
@@ -443,7 +453,17 @@ impl Module for Controls {
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
+            SystemEvent::DrivesChanged => self.devices.drives_changed(cx),
+            SystemEvent::Command { verb, .. } if matches!(verb.as_str(), "louder" | "quieter") => {
+                self.sync_audio_throttled();
+                self.set_out_volume(self.vol_level + if verb == "louder" { 0.02 } else { -0.02 });
+                cx.fx.redraw = true;
+            }
+            SystemEvent::Page(None) => {
+                self.devices.action = None;
+            }
             SystemEvent::Page(Some(ID)) => {
+                self.devices.refresh(cx);
                 self.sync_audio_throttled();
                 self.refresh_brightness(cx);
             }
@@ -586,11 +606,25 @@ impl Module for Controls {
         true
     }
 
+    fn next_tick(&self) -> Option<Instant> {
+        self.devices.deadline()
+    }
+    fn on_tick(&mut self, cx: &mut Cx) {
+        self.devices.tick(cx);
+    }
     fn page_height(&self, _w: f32) -> f32 {
-        182.0
+        if self.devices.open {
+            302.0
+        } else {
+            182.0
+        }
     }
 
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
+        if self.devices.open {
+            self.devices.draw(ui, r);
+            return;
+        }
         self.sync_audio_throttled();
         let (head, body) = r.split_top(20.0, 6.0);
         let dev_hint = if self.out_device.is_empty() {
@@ -598,7 +632,16 @@ impl Module for Controls {
         } else {
             format!("QUICK CONTROLS  ·  {}", truncate_chars(&self.out_device, 36).to_uppercase())
         };
-        ui.caption(&dev_hint, Rect::new(head.x, head.y, head.w, head.h));
+        ui.caption(&dev_hint, Rect::new(head.x, head.y, head.w - 92.0, head.h));
+        if ui.pill_button(
+            Rect::new(head.right() - 86.0, head.y - 2.0, 86.0, 23.0),
+            "Devices",
+            None,
+            ButtonStyle::filled(palette::TEAL.with_a(0.18)).fg(palette::TEAL),
+        ) {
+            self.devices.open = true;
+            ui.fx.layout_changed = true;
+        }
 
         let gap = 10.0;
         let row1_h = 56.0;

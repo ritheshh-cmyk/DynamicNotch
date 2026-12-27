@@ -23,6 +23,7 @@ pub struct ImageData {
     pub pixels: Arc<Vec<u8>>,
     /// Dominant vivid color, used to tint UI accents (e.g. visualizer bars).
     pub accent: Option<Color>,
+    pub dominant: Option<Color>,
 }
 
 impl std::fmt::Debug for ImageData {
@@ -33,8 +34,8 @@ impl std::fmt::Debug for ImageData {
 
 impl ImageData {
     pub fn from_pbgra(width: u32, height: u32, pixels: Vec<u8>) -> Self {
-        let accent = dominant_color(&pixels);
-        Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), width, height, pixels: Arc::new(pixels), accent }
+        let (dominant, accent) = palette(&pixels);
+        Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), width, height, pixels: Arc::new(pixels), dominant, accent }
     }
 }
 
@@ -85,49 +86,57 @@ pub unsafe fn from_source(wic: &IWICImagingFactory, source: &IWICBitmapSource, m
     Ok(ImageData::from_pbgra(nw, nh, buf))
 }
 
-/// Pick a vivid representative color: average of the most saturated pixels.
-fn dominant_color(px: &[u8]) -> Option<Color> {
-    let n = px.len() / 4;
-    if n == 0 {
-        return None;
-    }
-    let step = (n / 2048).max(1);
-    let mut buckets: Vec<(f32, [f32; 3])> = Vec::with_capacity(n / step + 1);
-    let mut i = 0;
-    while i < n {
-        let b = px[i * 4] as f32 / 255.0;
-        let g = px[i * 4 + 1] as f32 / 255.0;
-        let r = px[i * 4 + 2] as f32 / 255.0;
-        let a = px[i * 4 + 3] as f32 / 255.0;
-        if a > 0.5 {
-            let (r, g, b) = (r / a, g / a, b / a);
-            let max = r.max(g).max(b);
-            let min = r.min(g).min(b);
-            let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
-            // favour saturated, not-too-dark colors
-            let score = sat * (0.35 + max);
-            buckets.push((score, [r, g, b]));
+/// One bounded pass over the decoded bitmap. Keep population and chroma
+/// separate so the glass can follow a dark cover with a bright motif.
+fn palette(px: &[u8]) -> (Option<Color>, Option<Color>) {
+    let mut bins = [[0u32; 4]; 512];
+    let step = (px.len() / 4).div_ceil(4096).max(1);
+    for p in px.as_chunks::<4>().0.iter().step_by(step) {
+        if p[3] < 128 {
+            continue;
         }
-        i += step;
+        let channel = |i: usize| (p[i] as u32 * 255 / p[3] as u32).min(255);
+        let (r, g, b) = (channel(2), channel(1), channel(0));
+        let bin = &mut bins[((r >> 5) * 64 + (g >> 5) * 8 + (b >> 5)) as usize];
+        bin[0] += 1;
+        bin[1] += r;
+        bin[2] += g;
+        bin[3] += b;
     }
-    if buckets.is_empty() {
-        return None;
+    let mut count = 0;
+    let mut best = 0.;
+    let (mut base, mut accent) = (None, None);
+    for [n, r, g, b] in bins {
+        if n == 0 {
+            continue;
+        }
+        let scale = 1. / (255. * n as f32);
+        let c = Color::rgba(r as f32 * scale, g as f32 * scale, b as f32 * scale, 1.);
+        if n > count {
+            base = Some(c);
+            count = n;
+        }
+        let hi = c.r.max(c.g).max(c.b);
+        let chroma = hi - c.r.min(c.g).min(c.b);
+        let score = chroma * hi * (n as f32).powf(0.22);
+        if chroma > 0.09 && score > best {
+            best = score;
+            accent = Some(c.brighten_for_dark());
+        }
     }
-    buckets.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let take = (buckets.len() / 8).max(1);
-    let mut acc = [0.0f32; 3];
-    for (_, c) in buckets.iter().take(take) {
-        acc[0] += c[0];
-        acc[1] += c[1];
-        acc[2] += c[2];
+    (base, accent.or(base.map(|_| Color::white(0.92))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn separates_background_from_small_vivid_detail() {
+        let mut pixels = [16, 60, 18, 255].repeat(80);
+        pixels.extend([22, 240, 200, 255].repeat(20));
+        let (base, accent) = palette(&pixels);
+        assert!(base.unwrap().r < 0.1 && accent.unwrap().r > 0.75);
+        assert!(palette(&[0, 0, 0, 0]).0.is_none());
+        assert!(palette(&[22, 22, 22, 255]).1.unwrap().g > 0.9);
     }
-    let t = take as f32;
-    let c = Color::rgba(acc[0] / t, acc[1] / t, acc[2] / t, 1.0);
-    let max = c.r.max(c.g).max(c.b);
-    let min = c.r.min(c.g).min(c.b);
-    if max - min < 0.12 {
-        // basically grayscale artwork → neutral white accent
-        return Some(Color::white(0.9));
-    }
-    Some(c.brighten_for_dark())
 }
