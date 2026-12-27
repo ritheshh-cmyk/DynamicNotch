@@ -430,7 +430,7 @@ impl Media {
             }
         }
         let pos = self.position();
-        let frac = self.scrub_frac.unwrap_or_else(|| if dur > 0. { (pos / dur) as f32 } else { 0. }).clamp(0., 1.);
+        let frac = self.scrub_frac.unwrap_or(if dur > 0. { (pos / dur) as f32 } else { 0. }).clamp(0., 1.);
         let amplitude = if reactive && self.sound.meter.is_some() { 1.2 + 6. * self.sound.peak } else { 4.4 };
         let phase = if reactive { (pos * 5.4 % std::f64::consts::TAU) as f32 } else { 0. };
         let levels = self.sound.spectrum.as_ref().and_then(|s| s.levels()).filter(|_| reactive);
