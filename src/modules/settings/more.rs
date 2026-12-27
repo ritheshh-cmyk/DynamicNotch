@@ -271,10 +271,143 @@ impl Extra {
             _ => {}
         }
     }
+    fn smart_desktop(&mut self, ui: &mut Ui, r: Rect) {
+        let g = &ui.cfg.general;
+        let d = ui.desktop;
+        let until = d.snoozed_until.filter(|&end| end > ui.now);
+        let snoozed = until.is_some();
+        let local = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let state = if d.hidden(g) {
+            "Previews hidden".to_string()
+        } else if let Some(end) = until {
+            let secs = u64::from(local.wHour) * 3600
+                + u64::from(local.wMinute) * 60
+                + u64::from(local.wSecond)
+                + end.duration_since(ui.now).as_secs()
+                + 1;
+            format!("Snoozed until {:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+        } else if d.capture_active && g.quiet_capture {
+            "Mic or camera in use".into()
+        } else if d.quiet(g, local.wHour, ui.now) {
+            "Quiet hours active".into()
+        } else {
+            "Only affects the notch".into()
+        };
+        ui.p.text(
+            &state,
+            Rect::new(r.x + 201., r.y, r.w - 201., 26.),
+            &TextStyle::new(11.5, palette::TEXT_DIM).right(),
+        );
+        ui.caption("SNOOZE ROUTINE ALERTS", row(r, 34., 18.));
+        for (i, (title, minutes)) in
+            [("15 min", 15), ("30 min", 30), ("1 hour", 60), ("Resume", 0)].into_iter().enumerate()
+        {
+            if button(ui, cell(row(r, 56., 29.), i, 4), title, minutes == 0 && snoozed) {
+                ui.fx.snooze_minutes = Some(minutes);
+            }
+        }
+        toggle(ui, row(r, 95., 31.), "Daily quiet hours", "quiet_hours", g.quiet_hours);
+        for (i, (title, key, hour, other)) in
+            [("From", "quiet_start", g.quiet_start, g.quiet_end), ("Until", "quiet_end", g.quiet_end, g.quiet_start)]
+                .into_iter()
+                .enumerate()
+        {
+            let group = cell(row(r, 132., 29.), i, 2);
+            ui.p.text(&format!("{title}  {hour:02}:00"), group, &TextStyle::new(12., palette::TEXT).medium().center());
+            for (x, label, delta) in [(group.x, "−", 23), (group.right() - 33., "+", 1)] {
+                if button(ui, Rect::new(x, group.y, 33., 29.), label, false) {
+                    let mut next = (hour + delta) % 24;
+                    if next == other {
+                        next = (next + delta) % 24;
+                    }
+                    ui.fx.save_config.push(("general".into(), key.into(), next.to_string()));
+                }
+            }
+        }
+        let available = !g.ultra_light && ui.cfg.modules.privacy;
+        if available {
+            toggle(ui, row(r, 171., 32.), "Quiet while mic or camera is in use", "quiet_capture", g.quiet_capture);
+        } else {
+            label(ui, row(r, 168., 39.), "Mic and camera rules need the Privacy module with Ultra-light off.");
+        }
+        if button(ui, row(r, 212., 32.), &format!("Private apps  ·  {}", g.private_apps.len()), d.app_private) {
+            self.open("Private apps");
+            ui.fx.redraw = true;
+        }
+        label(ui,row(r,251.,53.),"Snooze and quiet hours allow urgent alerts. Resume ends only the snooze. Private apps hide previews and floating windows while in front.");
+    }
+
+    fn private_apps(&mut self, ui: &mut Ui, r: Rect) {
+        let d = ui.desktop;
+        let apps = &ui.cfg.general.private_apps;
+        let pages = apps.len().div_ceil(4).max(1);
+        self.offset = self.offset.min(pages - 1);
+        label(ui,row(r,32.,40.),"Switch to an app, then return here to add it. Rules match the program name. Pages you open or pin can still show content.");
+        let current = d.app.as_deref().unwrap_or("No app detected");
+        let name = Rect::new(r.x, r.y + 78., r.w - 121., 31.);
+        ui.p.text(current, name, &TextStyle::new(13., palette::TEXT).semibold());
+        let tag = if d.app_private {
+            "Added"
+        } else if apps.len() >= 32 {
+            "List full"
+        } else {
+            "Add app"
+        };
+        let mut update = None;
+        if d.app.is_some()
+            && button(ui, Rect::new(r.right() - 113., name.y, 113., 31.), tag, d.app_private)
+            && !d.app_private
+            && apps.len() < 32
+        {
+            let mut next = apps.clone();
+            next.insert(0, current.to_owned());
+            update = Some(next);
+            self.offset = 0;
+        }
+        if apps.is_empty() {
+            label(
+                ui,
+                row(r, 131., 44.),
+                "No automatic privacy rules. Manual Presentation mode is always available in Appearance.",
+            );
+        }
+        for (i, app) in apps.iter().enumerate().skip(self.offset * 4).take(4) {
+            let y = r.y + 119. + 36. * (i % 4) as f32;
+            let color = if current.eq_ignore_ascii_case(app) { ui.accent } else { palette::TEXT_DIM };
+            ui.p.text(app, Rect::new(r.x, y, r.w - 121., 30.), &TextStyle::new(12.5, color).medium());
+            if button(ui, Rect::new(r.right() - 113., y, 113., 30.), "Remove", false) {
+                let mut next = apps.clone();
+                next.remove(i);
+                update = Some(next);
+            }
+        }
+        if pages > 1 {
+            let nav = row(r, 269., 31.);
+            if self.offset > 0 && button(ui, cell(nav, 0, 3), "Previous", false) {
+                self.offset -= 1;
+            }
+            if self.offset + 1 < pages && button(ui, cell(nav, 2, 3), "Next", false) {
+                self.offset += 1;
+            }
+            ui.p.text(
+                &format!("{} / {pages}", self.offset + 1),
+                cell(nav, 1, 3),
+                &TextStyle::new(12., palette::TEXT_DIM).center(),
+            );
+        }
+        if let Some(rows) = update {
+            ui.fx.save_config.push(("general".into(), "private_apps".into(), serde_json::to_string(&rows).unwrap()));
+        }
+    }
+
     pub fn draw(&mut self, ui: &mut Ui, r: Rect) {
         let g = &ui.cfg.general;
         if self.page.is_empty() {
-            ui.caption("PERSONALIZE & MAINTAIN", row(r, 0.0, 22.0));
+            ui.caption("MORE SETTINGS", Rect::new(r.x, r.y, r.w - 160., 25.));
+            if button(ui, Rect::new(r.right() - 150., r.y, 150., 26.), "Smart Desktop", false) {
+                self.open("Smart Desktop");
+                ui.fx.redraw = true;
+            }
             for (i, title) in PAGES.into_iter().enumerate() {
                 if button(ui, cell(row(r, 32.0 + 47.0 * (i / 2) as f32, 40.0), i % 2, 2), title, false) {
                     self.open(title);
@@ -295,7 +428,11 @@ impl Extra {
             return;
         }
         if button(ui, Rect::new(r.x, r.y, 64.0, 26.0), "‹ Back", false) {
-            self.open(if self.page == "Module activity" { "Performance" } else { "" });
+            self.open(match self.page {
+                "Module activity" => "Performance",
+                "Private apps" => "Smart Desktop",
+                _ => "",
+            });
             ui.fx.keyboard_focus = Some(false);
             ui.fx.redraw = true;
             return;
@@ -306,6 +443,8 @@ impl Extra {
             &TextStyle::new(14.0, palette::TEXT).semibold(),
         );
         match self.page {
+            "Smart Desktop" => self.smart_desktop(ui, r),
+            "Private apps" => self.private_apps(ui, r),
             "Welcome" => {
                 ui.p.text("Make the notch yours", row(r, 34.0, 38.0), &TextStyle::new(21.0, palette::TEXT).semibold());
                 label(ui,row(r,76.0,46.0),"Hover to open. Use the pin to keep a page visible. Choose a layout now and change it later under More.");
@@ -392,7 +531,11 @@ impl Extra {
                 if let Some(v) = super::draw_slider_row(
                     ui,
                     row(r, 192.0, 30.0),
-                    if ui.cfg.general.lightweight || !ap.blur { "Opacity (needs blur)" } else { "Opacity" },
+                    if ap.material() != crate::config::Material::Liquid && (ui.cfg.general.lightweight || !ap.blur) {
+                        "Opacity (needs blur)"
+                    } else {
+                        "Opacity"
+                    },
                     ap.expanded_opacity,
                     0.2,
                     1.0,

@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-notch"
-version = "0.3.0"
+version = "0.7.0"
 edition = "2021"
 description = "A MacBook-style dynamic notch / desktop island for Windows"
 license = "MIT"

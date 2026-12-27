@@ -2,7 +2,7 @@
   #define Arch "x64"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.7.0"
 #endif
 [Setup]
 #ifdef SmokeTest

@@ -72,15 +72,18 @@ impl Module for Privacy {
             cx.fx.peek(
                 Peek::new(Icon::Camera, palette::GREEN, "Camera in use", join(&new_cam))
                     .key("privacy-cam")
+                    .urgent()
                     .duration_ms(2600),
             );
         } else if !new_mic.is_empty() {
             cx.fx.peek(
                 Peek::new(Icon::Mic, palette::ORANGE, "Microphone in use", join(&new_mic))
                     .key("privacy-mic")
+                    .urgent()
                     .duration_ms(2600),
             );
         }
+        cx.fx.capture_active = Some(!u.mic.is_empty() || !u.cam.is_empty());
         self.usage = u;
         cx.fx.redraw = true;
     }

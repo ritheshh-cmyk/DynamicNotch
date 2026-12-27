@@ -52,8 +52,11 @@ pub struct Ui<'p, 'a> {
     pub input: &'p Input,
     pub fx: &'p mut Effects,
     pub cfg: &'p Config,
+    pub desktop: &'p crate::desktop::Desktop,
     pub bus: &'p Bus,
     pub costs: &'p [ModuleCost],
+    pub glass_status: &'static str,
+    pub glass_effects: (bool, bool),
     pub now: Instant,
     /// Current accent color (album art driven or configured).
     pub accent: Color,
@@ -165,6 +168,18 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     // -- widgets --------------------------------------------------------------
 
+    pub fn magnetic(&self, r: Rect) -> Rect {
+        if self.interactive
+            && self.input.down.is_none()
+            && self.cfg.appearance.magnetic_controls
+            && !self.cfg.appearance.reduced_motion
+        {
+            self.p.magnet.attract(r)
+        } else {
+            r
+        }
+    }
+
     /// Round icon button. Returns true when clicked.
     pub fn icon_button(&mut self, r: Rect, icon: Icon, style: ButtonStyle) -> bool {
         let hover = self.hovered(r);
@@ -173,10 +188,11 @@ impl<'p, 'a> Ui<'p, 'a> {
             self.hot = true;
         }
         let bg = if hover { style.hover_bg } else { style.bg };
-        let rr = if pressed { r.inset(r.w * 0.04) } else { r };
+        let button = self.magnetic(r);
+        let rr = if pressed { r.inset(r.w * 0.04) } else { button };
         self.p.fill_rounded(rr, style.radius, bg);
         let s = r.w.min(r.h) * style.icon_scale * if pressed { 0.92 } else { 1.0 };
-        self.p.icon(icon, r.center_square(s), style.fg);
+        self.p.icon(icon, button.center_square(s), style.fg);
         self.clicked(r)
     }
 
@@ -188,6 +204,8 @@ impl<'p, 'a> Ui<'p, 'a> {
             self.hot = true;
         }
         let bg = if hover { style.hover_bg } else { style.bg };
+        let hit = r;
+        let r = self.magnetic(r);
         let rr = if pressed { r.inset(1.0) } else { r };
         self.p.fill_rounded(rr, style.radius.min(r.h * 0.5), bg);
         let ts = TextStyle::new((r.h * 0.42).clamp(10.0, 15.0), style.fg).medium().center();
@@ -202,7 +220,7 @@ impl<'p, 'a> Ui<'p, 'a> {
             }
             _ => self.p.text(label, r.inset_xy(3.0, 0.0), &ts),
         }
-        self.clicked(r)
+        self.clicked(hit)
     }
 
     /// The caret is a byte offset. Keep it visible even for long, multi-byte input.

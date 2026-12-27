@@ -50,6 +50,10 @@ pub struct General {
     pub wallpaper: bool,
     pub gradient: String,
     pub quiet_hours: bool,
+    pub quiet_start: u16,
+    pub quiet_end: u16,
+    pub quiet_capture: bool,
+    pub private_apps: Vec<String>,
     pub presentation: bool,
     pub layout: String,
     pub favorites: Vec<String>,
@@ -105,6 +109,10 @@ impl Default for General {
             wallpaper: false,
             gradient: String::new(),
             quiet_hours: false,
+            quiet_start: 22,
+            quiet_end: 7,
+            quiet_capture: false,
+            private_apps: Vec::new(),
             presentation: false,
             layout: "Default".into(),
             favorites: vec![],
@@ -139,6 +147,14 @@ pub struct Appearance {
     pub blur: bool,
     /// Select the liquid rim and clearer glass while blur is enabled.
     pub liquid_glass: bool,
+    /// Older configurations inherit the renderer preference until a profile is chosen.
+    pub glass_quality: Option<GlassQuality>,
+    pub glass_blur: f32,
+    pub reflections: f32,
+    pub pointer_light: bool,
+    pub auto_contrast: bool,
+    pub lens: bool,
+    pub magnetic_controls: bool,
     pub shadow: bool,
     /// 0 = no overshoot, 1 = very bouncy.
     pub bounce: f32,
@@ -172,9 +188,92 @@ pub enum Material {
     Liquid,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassQuality {
+    Lite,
+    Adaptive,
+    Premium,
+}
+
+impl GlassQuality {
+    pub const OPTIONS: [(Self, &'static str); 3] =
+        [(Self::Lite, "Lite"), (Self::Adaptive, "Adaptive"), (Self::Premium, "Premium")];
+
+    pub fn powered(self, on_battery: bool, saving: bool) -> Self {
+        if saving {
+            Self::Lite
+        } else if on_battery && self == Self::Premium {
+            Self::Adaptive
+        } else {
+            self
+        }
+    }
+
+    pub fn live_amount(self, reveal: f32) -> f32 {
+        match self {
+            Self::Lite => 0.,
+            Self::Adaptive => crate::anim::smoothstep(0., 0.85, reveal),
+            Self::Premium => 1.,
+        }
+    }
+}
+
+impl Config {
+    pub fn glass_quality(&self) -> GlassQuality {
+        self.appearance.glass_quality.unwrap_or(if self.general.lightweight {
+            GlassQuality::Lite
+        } else {
+            GlassQuality::Adaptive
+        })
+    }
+
+    pub fn start_in_software(&self) -> bool {
+        self.software_renderer()
+            || (self.appearance.material() == Material::Liquid
+                && self.glass_quality() == GlassQuality::Adaptive
+                && self.general.idle_style == "hidden")
+    }
+
+    pub fn software_renderer(&self) -> bool {
+        if self.appearance.material() == Material::Liquid {
+            self.glass_quality() == GlassQuality::Lite
+        } else {
+            self.general.lightweight
+        }
+    }
+}
+
 impl Material {
     pub const OPTIONS: [(Self, &'static str); 3] =
         [(Self::Solid, "Solid"), (Self::Frosted, "Frosted"), (Self::Liquid, "Liquid Glass")];
+}
+
+/// A finish is a snapshot of existing sliders. Moving a slider immediately
+/// creates a custom finish without a second source of truth in the config.
+#[derive(Clone, Copy)]
+pub struct GlassFinish(pub &'static str, pub f32, pub f32, pub f32);
+
+impl GlassFinish {
+    pub const ALL: [Self; 5] = [
+        Self("Crystal", 5., 0.75, 0.70),
+        Self("Frost", 15., 0.70, 0.48),
+        Self("Smoky", 8., 0.88, 0.36),
+        Self("Obsidian", 11., 1., 0.20),
+        Self("Transparent", 2., 0.24, 0.84),
+    ];
+    pub fn matches(self, ap: &Appearance) -> bool {
+        ap.glass_blur == self.1
+            && (ap.expanded_opacity - self.2).abs() < 0.005
+            && (ap.reflections - self.3).abs() < 0.005
+    }
+    pub fn changes(self, ap: &Appearance) -> Vec<(String, String, String)> {
+        let mut changes = ap.material_changes(Material::Liquid);
+        for (k, v) in [("glass_blur", self.1), ("expanded_opacity", self.2), ("reflections", self.3)] {
+            changes.push(("appearance".into(), k.into(), format!("{v:.2}")));
+        }
+        changes
+    }
 }
 
 impl Appearance {
@@ -209,6 +308,13 @@ impl Default for Appearance {
             expanded_opacity: 0.82,
             blur: true,
             liquid_glass: false,
+            glass_quality: None,
+            glass_blur: 5.,
+            reflections: 0.7,
+            pointer_light: true,
+            auto_contrast: true,
+            lens: true,
+            magnetic_controls: true,
             shadow: false,
             bounce: 0.3,
             animation_speed: 1.0,
@@ -349,6 +455,8 @@ impl Modules {
 #[serde(default)]
 pub struct MediaCfg {
     pub visualizer: bool,
+    /// Opt-in analysis of a matched player process tree while the player is visible.
+    pub spectrum: bool,
     /// Show a peek when the track changes.
     pub peek_on_track_change: bool,
     /// Keep the live activity this many seconds after playback pauses.
@@ -357,7 +465,7 @@ pub struct MediaCfg {
 
 impl Default for MediaCfg {
     fn default() -> Self {
-        Self { visualizer: true, peek_on_track_change: true, linger_after_pause_secs: 20 }
+        Self { visualizer: true, spectrum: false, peek_on_track_change: true, linger_after_pause_secs: 20 }
     }
 }
 
@@ -703,8 +811,32 @@ pub fn load() -> LoadResult {
 /// Persist a single `[section] key = value` change while keeping the user's
 /// comments and formatting intact.
 pub fn set_value(section: &str, key: &str, value: &str) {
+    set_values(&[(section.to_string(), key.to_string(), value.to_string())]);
+}
+
+/// One write per gesture so the watcher only sees the final style.
+pub fn set_values(changes: &[(String, String, String)]) {
+    if changes.is_empty() {
+        return;
+    }
     let path = config_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_TEMPLATE.to_string());
+    let mut text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_TEMPLATE.to_string(),
+        Err(e) => {
+            crate::log!("config read failed: {e}");
+            return;
+        }
+    };
+    for (section, key, value) in changes {
+        text = replace_value(&text, section, key, value);
+    }
+    if let Err(e) = std::fs::write(&path, text) {
+        crate::log!("config write failed: {e}");
+    }
+}
+
+fn replace_value(text: &str, section: &str, key: &str, value: &str) -> String {
     let mut out = Vec::new();
     let mut in_section = false;
     let mut done = false;
@@ -735,7 +867,7 @@ pub fn set_value(section: &str, key: &str, value: &str) {
         }
         out.push(format!("{key} = {value}"));
     }
-    let _ = std::fs::write(&path, out.join("\n") + "\n");
+    out.join("\n") + "\n"
 }
 
 impl Config {
@@ -743,6 +875,18 @@ impl Config {
         if self.general.ultra_light {
             self.general.lightweight = true;
         }
+        let g = &mut self.general;
+        if g.quiet_start > 23 || g.quiet_end > 23 || g.quiet_start == g.quiet_end {
+            (g.quiet_start, g.quiet_end) = (22, 7);
+        }
+        let mut seen = std::collections::HashSet::new();
+        g.private_apps.retain(|app| {
+            app.len() <= 1024
+                && app.to_ascii_lowercase().ends_with(".exe")
+                && !app.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?'))
+                && seen.insert(app.to_ascii_lowercase())
+        });
+        g.private_apps.truncate(32);
         self.general.favorites.truncate(6);
         self.general.home_order = self.general.widget_order().into_iter().map(String::from).collect();
         let a = &mut self.appearance;
@@ -751,6 +895,8 @@ impl Config {
         a.expanded_width = a.expanded_width.clamp(420.0, 1000.0);
         a.collapsed_opacity = a.collapsed_opacity.clamp(0.2, 1.0);
         a.expanded_opacity = a.expanded_opacity.clamp(0.2, 1.0);
+        a.glass_blur = if a.glass_blur.is_finite() { a.glass_blur.clamp(1., 16.).round() } else { 5. };
+        a.reflections = if a.reflections.is_finite() { a.reflections.clamp(0., 1.) } else { 0.7 };
         a.bounce = a.bounce.clamp(0.0, 1.0);
         a.animation_speed = a.animation_speed.clamp(0.25, 4.0);
         a.scale = a.scale.clamp(0.5, 2.5);
@@ -784,6 +930,10 @@ battery_saver = true
 check_updates = false
 install_updates = false
 quiet_hours = false
+quiet_start = 22
+quiet_end = 7
+quiet_capture = false
+private_apps = []
 presentation = false
 gestures = false
 auto_theme = false
@@ -813,6 +963,14 @@ collapsed_opacity = 1.0
 expanded_opacity = 0.82
 blur = true
 liquid_glass = false
+# Explicit quality applies only to Liquid Glass. Choose lite, adaptive or premium.
+# glass_quality = "adaptive"
+glass_blur = 5
+reflections = 0.7
+pointer_light = true
+auto_contrast = true
+lens = true
+magnetic_controls = true
 shadow = false
 # 0 = no overshoot ... 1 = very bouncy
 bounce = 0.3
@@ -870,6 +1028,7 @@ settings = true
 
 [media]
 visualizer = true
+spectrum = false
 peek_on_track_change = true
 linger_after_pause_secs = 20
 
@@ -993,6 +1152,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glass_preserves_module_limits_and_legacy_preferences() {
+        use GlassQuality::*;
+        let mut c = Config::default();
+        c.appearance.liquid_glass = true;
+        assert_eq!(c.glass_quality(), Adaptive);
+        c.general.ultra_light = true;
+        c.general.idle_style = "hidden".into();
+        c = c.sanitized();
+        assert_eq!(c.glass_quality(), Lite);
+        for (q, _) in GlassQuality::OPTIONS {
+            c.appearance.glass_quality = Some(q);
+            let restored: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+            assert!(restored.general.ultra_light && restored.general.lightweight);
+            assert_eq!(restored.glass_quality(), q);
+            assert_eq!(restored.software_renderer(), q == Lite);
+            assert_eq!(restored.start_in_software(), q != Premium);
+        }
+        c.appearance.liquid_glass = false;
+        assert!(c.software_renderer());
+    }
+
+    #[test]
+    fn quality_reduces_on_battery_and_releases_live_blur_at_idle() {
+        use GlassQuality::*;
+        for (q, _) in GlassQuality::OPTIONS {
+            assert_eq!(q.powered(false, false), q);
+            assert_eq!(q.powered(true, true), Lite);
+        }
+        assert_eq!(Premium.powered(true, false), Adaptive);
+        assert_eq!(Lite.powered(true, false), Lite);
+        assert_eq!(Lite.live_amount(1.), 0.);
+        assert_eq!(Premium.live_amount(0.), 1.);
+        assert_eq!(Adaptive.live_amount(0.), 0.);
+        assert_eq!(Adaptive.live_amount(1.), 1.);
+        let samples: Vec<_> = (0..=100).map(|i| Adaptive.live_amount(i as f32 / 100.)).collect();
+        assert!(samples.windows(2).all(|s| (0.0..0.02).contains(&(s[1] - s[0]))));
+        assert_eq!(samples[100], 1.);
+    }
+
+    #[test]
+    fn glass_controls_bound_invalid_values() {
+        let c: Config = toml::from_str("[appearance]\nglass_blur=100\nreflections=-0.1").unwrap();
+        let ap = c.sanitized().appearance;
+        assert_eq!((ap.glass_blur, ap.reflections), (16., 0.));
+    }
+
+    #[test]
     fn surface_works_with_old_configs_and_preserves_themes() {
         for (prefs, expected) in [
             ("", Material::Frosted),
@@ -1012,6 +1218,25 @@ mod tests {
                 assert_eq!(config.appearance.material(), next);
                 assert_eq!(config.appearance.theme, "rose");
             }
+        }
+    }
+
+    #[test]
+    fn each_glass_finish_round_trips_and_preserves_other_preferences() {
+        let original="[general]\nultra_light = true\n# preserve this\n[appearance]\nblur = false\nlens = false\nglass_quality = \"premium\"\n";
+        let cfg: Config = toml::from_str(original).unwrap();
+        for finish in GlassFinish::ALL {
+            let mut text = original.to_string();
+            for (group, key, value) in finish.changes(&cfg.appearance) {
+                text = replace_value(&text, &group, &key, &value);
+            }
+            assert!(text.contains("# preserve this"));
+            let c: Config = toml::from_str(&text).unwrap();
+            assert!(c.general.ultra_light && !c.appearance.lens);
+            assert_eq!(c.glass_quality(), GlassQuality::Premium);
+            assert_eq!(c.appearance.material(), Material::Liquid);
+            assert!(finish.matches(&c.appearance));
+            assert_eq!(GlassFinish::ALL.iter().filter(|f| f.matches(&c.appearance)).count(), 1);
         }
     }
 
@@ -1069,6 +1294,19 @@ home_order = ["stats", "unknown", "notes", "stats"]
         assert_eq!(c.general.monitor_offsets["2"], -120.0);
         assert!(!c.general.lightweight);
         assert!(c.general.smart_expand);
+    }
+
+    #[test]
+    fn smart_desktop_rejects_invalid_rules_and_keeps_existing_defaults() {
+        let mut cfg = Config::default();
+        cfg.general.quiet_start = 24;
+        cfg.general.quiet_end = 24;
+        cfg.general.private_apps =
+            ["Demo.exe", "DEMO.EXE", "*", "path/to/demo.exe", "*.exe", "other.exe"].map(String::from).into();
+        let cfg = cfg.sanitized();
+        assert_eq!((cfg.general.quiet_start, cfg.general.quiet_end), (22, 7));
+        assert_eq!(cfg.general.private_apps, ["Demo.exe", "other.exe"]);
+        assert!(!cfg.general.quiet_capture && !cfg.general.quiet_hours && !cfg.media.spectrum);
     }
 
     #[test]

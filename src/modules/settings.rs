@@ -14,11 +14,12 @@ const ID: ModuleId = "settings";
 pub struct Settings {
     tab: usize,
     extra: more::Extra,
+    glass: Option<GlassSettings>,
 }
 
 impl Settings {
     pub fn new() -> Self {
-        Self { tab: 0, extra: Default::default() }
+        Self { tab: 0, extra: Default::default(), glass: None }
     }
 }
 
@@ -93,6 +94,7 @@ impl Module for Settings {
                     ui.fx.keyboard_focus = Some(false);
                 }
                 self.tab = i;
+                self.glass = None;
                 ui.fx.redraw = true;
             }
         }
@@ -103,6 +105,13 @@ impl Module for Settings {
             3 => return draw_modules(ui, body),
             4 => return draw_display(ui, body),
             5 => return self.extra.draw(ui, body),
+            0 if self.glass.is_some() => {
+                if self.glass.as_mut().unwrap().draw(ui, body) {
+                    self.glass = None;
+                    ui.fx.redraw = true;
+                }
+                return;
+            }
             _ => {}
         }
         let ap = &ui.cfg.appearance;
@@ -125,7 +134,6 @@ impl Module for Settings {
         }
         for (i, (label, key, val, min, max)) in [
             ("Island top offset", "top_offset", ap.top_offset, 0.0, 48.0),
-            ("Spring bounce", "bounce", ap.bounce, 0.0, 1.0),
             ("Collapsed width", "notch_width", ap.notch_width, 80.0, 600.0),
         ]
         .into_iter()
@@ -135,6 +143,20 @@ impl Module for Settings {
             if let Some(value) = draw_slider_row(ui, row, label, val, min, max) {
                 ui.fx.save_config.push(("appearance".into(), key.into(), value));
             }
+        }
+        let quality = match ui.cfg.glass_quality() {
+            crate::config::GlassQuality::Lite => "Lite",
+            crate::config::GlassQuality::Adaptive => "Adaptive",
+            crate::config::GlassQuality::Premium => "Premium",
+        };
+        let label = if ap.material() == Material::Liquid {
+            format!("Glass settings   ·   {quality}    ›")
+        } else {
+            "Glass settings & bounce    ›".to_owned()
+        };
+        if ui.pill_button(Rect::new(r.x, r.y + 224., r.w, 30.), &label, None, choice_style(true, ui.accent)) {
+            self.glass = Some(GlassSettings::default());
+            ui.fx.redraw = true;
         }
         ui.caption("THEME", Rect::new(r.x, r.y + 260.0, r.w, 16.0));
         let presets = ["Obsidian", "Midnight", "Frosted", "Rose", "Emerald"];
@@ -165,7 +187,7 @@ impl Module for Settings {
 fn draw_material(ui: &mut Ui, r: Rect) {
     let ap = &ui.cfg.appearance;
     let current = ap.material();
-    let lite = ui.cfg.general.lightweight && current == Material::Liquid;
+    let lite = ui.cfg.software_renderer() && current == Material::Liquid;
     let label = if lite { "SURFACE · LITE" } else { "SURFACE" };
     ui.caption(label, Rect::new(r.x, r.y, 96., r.h));
     let group = Rect::new(r.x + 98., r.y, r.w - 98., r.h);
@@ -184,13 +206,189 @@ fn draw_material(ui: &mut Ui, r: Rect) {
     }
 }
 
+/// The preview follows the same spring and damping as the full island.
+struct GlassSettings {
+    effects: bool,
+    bounce: crate::anim::Spring,
+    last: std::time::Instant,
+}
+
+impl Default for GlassSettings {
+    fn default() -> Self {
+        Self { effects: false, bounce: crate::anim::Spring::new(0., 0.4, 1.), last: std::time::Instant::now() }
+    }
+}
+
+impl GlassSettings {
+    fn draw(&mut self, ui: &mut Ui, r: Rect) -> bool {
+        use crate::config::{GlassFinish, GlassQuality};
+        if self.effects {
+            self.effects = draw_glass_effects(ui, r);
+            return false;
+        }
+        let row = |y, h| Rect::new(r.x, r.y + y, r.w, h);
+        if ui.pill_button(Rect::new(r.x, r.y, 70., 26.), "‹  Style", None, choice_style(false, ui.accent)) {
+            return true;
+        }
+        ui.p.text(
+            "Liquid Glass",
+            Rect::new(r.x + 82., r.y, r.w - 200., 26.),
+            &TextStyle::new(15., palette::TEXT).semibold(),
+        );
+        let ap = &ui.cfg.appearance;
+        let liquid = ap.material() == Material::Liquid;
+        let chosen = ui.cfg.glass_quality();
+        let band = row(36., 34.);
+        ui.p.fill_rounded(band, 17., Color::black(0.24));
+        let width = (band.w - 4.) / 3.;
+        for (i, (mode, label)) in GlassQuality::OPTIONS.into_iter().enumerate() {
+            let rect = Rect::new(r.x + 2. + i as f32 * width, band.y + 2., width - 1., 30.);
+            let style = if liquid && mode == chosen {
+                ButtonStyle::filled(palette::TEXT).fg(Color::hex(0x10131c))
+            } else {
+                ButtonStyle::filled(Color::white(0.)).fg(palette::TEXT)
+            };
+            if ui.pill_button(rect, label, None, style) {
+                ui.fx.save_config.extend(ap.material_changes(Material::Liquid));
+                ui.fx.save_config.push((
+                    "appearance".into(),
+                    "glass_quality".into(),
+                    format!("{:?}", label.to_ascii_lowercase()),
+                ));
+            }
+        }
+        let step = (r.w + 4.) / GlassFinish::ALL.len() as f32;
+        for (i, finish) in GlassFinish::ALL.into_iter().enumerate() {
+            let rect = Rect::new(r.x + i as f32 * step, r.y + 74., step - 4., 24.);
+            let active = liquid && finish.matches(ap);
+            if ui.pill_button(rect, finish.0, None, choice_style(active, ui.accent)) && !active {
+                ui.fx.save_config.extend(finish.changes(ap));
+            }
+        }
+        let mut preview =
+            super::GlassPreview { blur: ap.glass_blur, opacity: ap.expanded_opacity, reflections: ap.reflections };
+        let mut spring = ap.bounce;
+        let mut previewing = false;
+        for (i, (label, key, value, min, max)) in [
+            ("Blur radius", "glass_blur", &mut preview.blur, 1., 16.),
+            ("Opacity", "expanded_opacity", &mut preview.opacity, 0.2, 1.),
+            ("Reflections", "reflections", &mut preview.reflections, 0., 1.),
+            ("Spring bounce", "bounce", &mut spring, 0., 1.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rr = row(102. + i as f32 * 36., 31.);
+            if let Some(v) = slider_value(ui, rr, label, *value, min, max) {
+                *value = v;
+                if ui.input.click.is_some() {
+                    ui.fx.save_config.push(("appearance".into(), key.into(), format!("{v:.2}")));
+                } else if i < 3 {
+                    previewing = true;
+                }
+            }
+        }
+        if previewing {
+            ui.fx.glass_preview = Some(preview);
+        }
+        let moved = if ap.reduced_motion {
+            self.bounce.snap(0.);
+            false
+        } else {
+            self.bounce.set_params(0.4 / ap.animation_speed, 1. - 0.32 * spring);
+            self.bounce.set_target(if spring != ap.bounce { 1. } else { 0. });
+            self.bounce.step(ui.now.saturating_duration_since(self.last).as_secs_f32().min(1. / 30.))
+        };
+        ui.fx.animate |= moved;
+        self.last = ui.now;
+        let w = 48. + 42. * self.bounce.value;
+        let mini = Rect::new(r.right() - 53. - w * 0.5, r.y + 5., w, 16.);
+        ui.p.fill_rounded(mini, 8., Color::black(0.55));
+        ui.p.glass_edge(mini, 8., 0.9);
+        ui.p.fill_circle(mini.cx(), mini.cy(), 2.5, ui.accent);
+        let split = r.w * 0.57;
+        if draw_toggle_row(ui, Rect::new(r.x, r.y + 247., split - 4., 32.), "Follow pointer", ap.pointer_light) {
+            ui.fx.save_config.push(("appearance".into(), "pointer_light".into(), (!ap.pointer_light).to_string()));
+        }
+        if ui.pill_button(
+            Rect::new(r.x + split + 4., r.y + 247., r.w - split - 4., 32.),
+            "Effects    ›",
+            None,
+            choice_style(false, ui.accent),
+        ) {
+            self.effects = true;
+            self.bounce.snap(0.);
+        }
+        let help = if ap.reduced_motion { "Reduce motion pauses pointer and spring effects." } else { ui.glass_status };
+        ui.p.text(help, row(284., 23.), &TextStyle::new(11.5, palette::TEXT_DIM).center());
+        false
+    }
+}
+
+fn draw_glass_effects(ui: &mut Ui, r: Rect) -> bool {
+    if ui.pill_button(Rect::new(r.x, r.y, 76., 26.), "‹  Glass", None, choice_style(false, ui.accent)) {
+        return false;
+    }
+    ui.p.text(
+        "Glass effects",
+        Rect::new(r.x + 88., r.y, r.w - 98., 26.),
+        &TextStyle::new(15., palette::TEXT).semibold(),
+    );
+    let ap = &ui.cfg.appearance;
+    let (contrast, edge) = ui.glass_effects;
+    for (i, (label, key, on, note)) in [
+        (
+            "Adaptive contrast",
+            "auto_contrast",
+            ap.auto_contrast,
+            if ap.auto_contrast && !contrast {
+                "Uses the darker tint when filtering is unavailable."
+            } else {
+                "Softens bright desktop colors behind the text."
+            },
+        ),
+        (
+            "Curved edge",
+            "lens",
+            ap.lens,
+            if ap.lens && !edge {
+                "The clear edge requires live blur."
+            } else {
+                "A clearer band follows the light along the rim."
+            },
+        ),
+        (
+            "Magnetic controls",
+            "magnetic_controls",
+            ap.magnetic_controls,
+            "Buttons lean toward the pointer. Click targets stay fixed.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rect = Rect::new(r.x, r.y + 42. + i as f32 * 78., r.w, 32.);
+        if draw_toggle_row(ui, rect, label, on) {
+            ui.fx.save_config.push(("appearance".into(), key.into(), (!on).to_string()));
+        }
+        ui.p.text(
+            note,
+            Rect::new(rect.x + 10., rect.bottom() + 2., rect.w - 18., 32.),
+            &TextStyle::new(11.8, palette::TEXT_DIM).wrap(),
+        );
+    }
+    let help = if ap.reduced_motion { "Reduce motion pauses magnetic controls." } else { ui.glass_status };
+    ui.p.text(help, Rect::new(r.x, r.y + 280., r.w, 24.), &TextStyle::new(11.5, palette::TEXT_DIM).center());
+    true
+}
+
 fn draw_motion(ui: &mut Ui, r: Rect) {
     let ap = &ui.cfg.appearance;
     let general = &ui.cfg.general;
     for (i, (label, help, section, key, on)) in [
         (
             "Lightweight mode",
-            "Skips blur, shadows, glow, music bars and GPU sampling.",
+            "Limits effects and sampling. Glass settings can override blur.",
             "general",
             "lightweight",
             general.lightweight,
@@ -430,6 +628,11 @@ fn draw_toggle_row(ui: &mut Ui, row: Rect, label: &str, on: bool) -> bool {
 }
 
 fn draw_slider_row(ui: &mut Ui, row: Rect, label: &str, val: f32, min: f32, max: f32) -> Option<String> {
+    let value = slider_value(ui, row, label, val, min, max)?;
+    ui.input.click.map(|_| if max <= 4. { format!("{value:.2}") } else { format!("{value:.0}") })
+}
+
+fn slider_value(ui: &mut Ui, row: Rect, label: &str, val: f32, min: f32, max: f32) -> Option<f32> {
     let track = Rect::new(row.x + 132.0, row.cy() - 2.5, row.w - 198.0, 5.0);
     let update = ui.slider_fraction(Rect::new(track.x, row.y, track.w, row.h));
     let frac = update.unwrap_or((val - min) / (max - min)).clamp(0.0, 1.0);
@@ -444,5 +647,5 @@ fn draw_slider_row(ui: &mut Ui, row: Rect, label: &str, val: f32, min: f32, max:
         Rect::new(row.right() - 56.0, row.y, 44.0, row.h),
         &TextStyle::new(12.0, palette::TEXT_DIM).mono().right(),
     );
-    update.and(ui.input.click).map(|_| text)
+    update.map(|_| if max <= 4. { (shown * 100.).round() / 100. } else { shown.round() })
 }

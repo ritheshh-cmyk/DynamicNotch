@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{lerp, Spring};
 use crate::bus::{Bus, Msg};
-use crate::config::{self, Config, LoadResult};
+use crate::config::{self, Config, GlassQuality, LoadResult, Material};
 use crate::gfx::{self, icons, Gfx, Icon, Painter, Res, TextStyle};
 use crate::host::Host;
 use crate::hotkeys::{self, Action};
@@ -97,7 +97,10 @@ struct Anim {
     compact: Spring,
     peek: Spring,
     exp: Spring,
+    page_entry: Spring,
+    backdrop: Spring,
     shown: Spring,
+    growing: bool,
     /// Secondary live-activity bubble (0 hidden .. 1 fully out).
     sec: Spring,
 }
@@ -113,7 +116,10 @@ impl Anim {
             compact: Spring::unit(0.0, 0.18, 1.0),
             peek: Spring::unit(0.0, 0.2, 1.0),
             exp: Spring::unit(0.0, 0.22, 1.0),
-            shown: Spring::unit(0.0, 0.5, 0.8),
+            page_entry: Spring::unit(1., 0.19, 1.),
+            backdrop: Spring::unit(0., 0.27, 1.),
+            shown: Spring::unit(0.0, 0.32, 1.),
+            growing: true,
             sec: Spring::unit(0.0, 0.45, 0.8),
         }
         .with_h(h)
@@ -122,6 +128,35 @@ impl Anim {
         self.h.snap(0.0);
         self
     }
+    // Reveal from the anchored edge. Moving the rim up while drawing a
+    // full-height silhouette at y=0 leaves a second bottom edge.
+    fn bounds(&self, win_w: f32, win_h: f32, top: f32) -> Rect {
+        let margin = if top > 0. { 0. } else { self.ear.value.max(0.) };
+        let w = self.w.value.max(0.).min((win_w - 2. * margin).max(0.));
+        let h = self.h.value.clamp(0., (win_h - top).max(0.)) * self.shown.value.clamp(0., 1.);
+        Rect::new((win_w - w) * 0.5, top, w, h)
+    }
+
+    fn target_shape(&mut self, t: &Targets, speed: f32, bounce: f32) {
+        // Keep one response through overshoot. Changing damping as the spring
+        // crosses its destination used to produce a second kick on the way back.
+        if t.w != self.w.target || t.h != self.h.target {
+            self.growing = t.w > self.w.value + 0.5 || t.h > self.h.value + 0.5;
+        }
+        let (resp, damp) =
+            if self.growing { (0.40 / speed, 1.0 - 0.32 * bounce) } else { (0.30 / speed, 1.0 - 0.09 * bounce) };
+        for s in [&mut self.w, &mut self.h, &mut self.r] {
+            s.set_params(resp, damp);
+        }
+        self.w.set_target(t.w);
+        self.h.set_target(t.h);
+        self.r.set_target(t.r);
+        self.ear.set_target(t.ear);
+        self.glass.set_target(t.glass);
+        self.shown.set_params(0.32 / speed, 1.0);
+        self.shown.set_target(if t.shown { 1.0 } else { 0.0 });
+    }
+
     fn step(&mut self, dt: f32) -> bool {
         let mut m = false;
         for s in [
@@ -133,6 +168,8 @@ impl Anim {
             &mut self.compact,
             &mut self.peek,
             &mut self.exp,
+            &mut self.page_entry,
+            &mut self.backdrop,
             &mut self.shown,
             &mut self.sec,
         ] {
@@ -187,6 +224,7 @@ pub struct App {
     pinned: bool,
     page: ModuleId,
     peek: Option<ActivePeek>,
+    fading_peek: Option<Peek>,
     peek_queue: VecDeque<Peek>,
 
     hovering: bool,
@@ -209,6 +247,10 @@ pub struct App {
     fs_hidden: bool,
     user_hidden: bool,
     saving: bool,
+    on_battery: bool,
+    light: gfx::GlassLight,
+    preview: Option<modules::GlassPreview>,
+    gpu_failed: bool,
     activity_index: usize,
     shown_once: bool,
 
@@ -237,19 +279,33 @@ pub struct App {
     stats: (Option<Instant>, u32, u32, u32),
     debug: bool,
     focus_mode: bool,
+    desktop: crate::desktop::Desktop,
 }
 
 fn render_backend(hwnd: HWND, software: bool) -> Result<(Gfx, Res, Host)> {
     let gfx = Gfx::new(software)?;
     gfx.set_budget(software);
     let host = Host::new(hwnd, &gfx, 64, 64)?;
-    let res = Res::new(&gfx, host.resource_target(&gfx)?)?;
+    let res = Res::new(host.resource_target(&gfx)?)?;
     Ok((gfx, res, host))
 }
 
 impl App {
     pub fn new(hwnd: HWND, cfg: Config) -> Result<Box<App>> {
-        let (gfx, res, host) = render_backend(hwnd, cfg.general.lightweight)?;
+        let software = cfg.start_in_software();
+        let (gfx, res, host) = render_backend(hwnd, software).or_else(|e| {
+            if software {
+                return Err(e);
+            }
+            log!("GPU unavailable, using Lite: {e}");
+            crate::window::renderer_style(hwnd, true);
+            render_backend(hwnd, true)
+        })?;
+        let gpu_failed = !software && gfx.gpu.is_none();
+        gfx.set_budget(
+            cfg.general.lightweight
+                || (cfg.appearance.material() == Material::Liquid && cfg.glass_quality() == GlassQuality::Adaptive),
+        );
         let shwnd = SendHwnd::new(hwnd);
         let pacer = Pacer::new(shwnd);
         let (bus, rx) = Bus::new(shwnd);
@@ -285,6 +341,7 @@ impl App {
             pinned: false,
             page: HOME,
             peek: None,
+            fading_peek: None,
             peek_queue: VecDeque::new(),
             hovering: false,
             hover_since: None,
@@ -303,6 +360,10 @@ impl App {
             fs_hidden: false,
             user_hidden: false,
             saving: modules::battery::saving(),
+            on_battery: modules::battery::on_battery(),
+            light: Default::default(),
+            preview: None,
+            gpu_failed,
             activity_index: 0,
             shown_once: false,
             tray: None,
@@ -324,6 +385,7 @@ impl App {
             stats: (None, 0, 0, 0),
             debug: std::env::var_os("DN_DEBUG").is_some(),
             focus_mode,
+            desktop: Default::default(),
             cfg,
         }))
     }
@@ -487,7 +549,7 @@ impl App {
                 }
                 let resizing = self.mode == Mode::Expanded
                     && (self.anim.exp.value < 0.97
-                        || (self.anim.h.value - self.targets().h).abs() > 2.0
+                        || (self.body_rect().h - self.targets().h).abs() > 2.0
                         || (self.anim.w.value - self.cfg.appearance.expanded_width).abs() > 2.0);
                 if resizing {
                     self.input.down = None;
@@ -621,6 +683,7 @@ impl App {
                     self.place();
                 }
                 self.saving = modules::battery::saving();
+                self.on_battery = modules::battery::on_battery();
                 self.broadcast(SystemEvent::PowerChanged);
                 self.request_frame();
                 Some(LRESULT(1))
@@ -869,16 +932,24 @@ impl App {
 
     fn apply_effects(&mut self, fx: Effects) {
         let saved_config = !fx.save_config.is_empty();
-        for (s, k, v) in &fx.save_config {
-            config::set_value(s, k, v);
-        }
+        config::set_values(&fx.save_config);
         if saved_config || fx.reload {
             self.reload_config();
+        }
+        if let Some(minutes) = fx.snooze_minutes {
+            self.desktop.snooze(minutes, Instant::now());
+            self.filter_previews();
+            self.request_frame();
+        }
+        if let Some(active) = fx.capture_active {
+            self.desktop.capture_active = active;
+            self.filter_previews();
         }
         if let Some(f) = fx.focus_mode {
             let next = f && self.cfg.modules.timer;
             if next != self.focus_mode {
                 self.focus_mode = next;
+                self.filter_previews();
                 self.broadcast(SystemEvent::Command {
                     verb: "focus-state".into(),
                     args: vec![if next { "on" } else { "off" }.into()],
@@ -977,6 +1048,9 @@ impl App {
                 self.started[i] = false;
             }
         }
+        if !self.module_index("privacy").is_some_and(|i| self.started[i]) {
+            self.desktop.capture_active = false;
+        }
         if !self.cfg.modules.timer {
             self.focus_mode = false;
         }
@@ -1006,7 +1080,7 @@ impl App {
     fn refresh_activity(&mut self) {
         let mut acts: Vec<Activity> = Vec::new();
         self.indicators.clear();
-        if self.cfg.general.presentation {
+        if self.desktop.hidden(&self.cfg.general) {
             self.activity = None;
             self.secondary = None;
             self.accent = Color::parse(&self.cfg.appearance.accent).unwrap_or(Color::white(0.92));
@@ -1049,6 +1123,12 @@ impl App {
 
     fn on_wake(&mut self) {
         let now = Instant::now();
+        if self.desktop.snoozed_until.is_some_and(|end| now >= end) {
+            self.desktop.snoozed_until = None;
+            if self.page == "settings" && self.mode == Mode::Expanded {
+                self.request_frame();
+            }
+        }
         // module ticks
         let mut fx = Effects::default();
         {
@@ -1069,6 +1149,7 @@ impl App {
             self.res.trim_idle(self.mode != Mode::Expanded || self.fs_hidden);
             self.host.reset_dc(&self.gfx);
             self.gfx.trim();
+            self.sync_renderer(true);
         }
         if self.mode == Mode::Expanded && self.page == HOME && !self.fs_hidden {
             let st = unsafe { GetLocalTime() };
@@ -1113,6 +1194,9 @@ impl App {
                 consider(p.until);
             }
         }
+        if let Some(end) = self.desktop.snoozed_until {
+            consider(end);
+        }
         if let Some(t) = self.trim_at {
             consider(t);
         }
@@ -1155,7 +1239,6 @@ impl App {
         }
         if let Some(p) = &self.peek {
             if now >= p.until && !(self.hovering && self.mode == Mode::Peek) {
-                self.peek = None;
                 self.next_peek();
             }
         }
@@ -1188,11 +1271,17 @@ impl App {
                 self.activity.as_ref().and_then(|a| a.page).filter(|p| self.page_available(p)).unwrap_or(HOME)
             }
         });
+        if target == "settings" && (self.mode != Mode::Expanded || self.page != target) {
+            self.refresh_desktop(true);
+        }
         let was = self.mode;
         let changed = was != Mode::Expanded || self.page != target;
+        if was == Mode::Expanded && changed && !self.cfg.appearance.reduced_motion {
+            self.anim.page_entry.snap(0.);
+        }
         self.page = target;
         self.mode = Mode::Expanded;
-        self.peek = None;
+        self.fading_peek = self.peek.take().map(|p| p.peek);
         self.leave_since = None;
         self.auto_close = if self.hovering { None } else { Some(Instant::now() + Duration::from_secs(8)) };
         let wants_kb = self.module_index(target).is_some_and(|i| self.modules[i].wants_keyboard());
@@ -1279,14 +1368,49 @@ impl App {
         }
     }
 
+    fn refresh_desktop(&mut self, settings: bool) {
+        // Reuse the foreground hook. Only resolve filenames while choosing
+        // rules or matching a configured list. Never inspect window titles.
+        let name = if settings || !self.cfg.general.private_apps.is_empty() {
+            crate::modules::apps::process_exe_name(self.loc_pid)
+        } else {
+            None
+        };
+        let private = self.desktop.app_private;
+        self.desktop.update_app(name, &self.cfg.general);
+        if private != self.desktop.app_private || settings {
+            self.filter_previews();
+            self.request_frame();
+        }
+    }
+
+    fn filter_previews(&mut self) {
+        let hour = unsafe { GetLocalTime() }.wHour;
+        let now = Instant::now();
+        let allow = |p: &Peek| self.desktop.permits(&self.cfg.general, self.focus_mode, p.urgent, hour, now);
+        self.peek_queue.retain(&allow);
+        if self.fading_peek.as_ref().is_some_and(|p| !allow(p)) {
+            self.fading_peek = None;
+        }
+        if self.peek.as_ref().is_some_and(|p| !allow(&p.peek)) {
+            self.peek = None;
+            if self.mode == Mode::Peek {
+                self.next_peek();
+            }
+        }
+    }
+
     fn push_peek(&mut self, p: Peek) {
-        if self.cfg.general.presentation || self.user_hidden || self.fs_hidden {
-            return;
-        }
-        if self.cfg.general.quiet_hours && !p.urgent && !(7..22).contains(&unsafe { GetLocalTime() }.wHour) {
-            return;
-        }
-        if self.focus_mode && !p.urgent {
+        if self.user_hidden
+            || self.fs_hidden
+            || !self.desktop.permits(
+                &self.cfg.general,
+                self.focus_mode,
+                p.urgent,
+                unsafe { GetLocalTime() }.wHour,
+                Instant::now(),
+            )
+        {
             return;
         }
         if self.mode == Mode::Expanded {
@@ -1327,13 +1451,18 @@ impl App {
         if self.mode == Mode::Expanded {
             return;
         }
+        if !self.peek_queue.is_empty() {
+            let hour = unsafe { GetLocalTime() }.wHour;
+            let now = Instant::now();
+            self.peek_queue.retain(|p| self.desktop.permits(&self.cfg.general, self.focus_mode, p.urgent, hour, now));
+        }
         match self.peek_queue.pop_front() {
             Some(p) => {
                 self.peek = Some(ActivePeek { until: Instant::now() + p.duration, peek: p });
                 self.mode = Mode::Peek;
             }
             None => {
-                self.peek = None;
+                self.fading_peek = self.peek.take().map(|p| p.peek);
                 self.mode = Mode::Idle;
             }
         }
@@ -1409,11 +1538,7 @@ impl App {
     }
 
     fn body_rect(&self) -> Rect {
-        let w = self.anim.w.value;
-        let h = self.anim.h.value;
-        let y_off = self.top_offset();
-        let shift = (1.0 - self.anim.shown.value) * (h + y_off + 14.0);
-        Rect::new(self.win_w * 0.5 - w * 0.5, y_off - shift, w, h)
+        self.anim.bounds(self.win_w, self.win_h, self.top_offset())
     }
 
     fn target_body_rect(&self) -> Rect {
@@ -1462,8 +1587,14 @@ impl App {
         self.set_hover(inside);
         let before = self.input.mouse;
         self.input.mouse = if inside { Some((x, y)) } else { None };
-        // Only the expanded/peek UI has hover states worth a frame.
-        if self.mode != Mode::Idle && before != self.input.mouse {
+        // Premium can also track the pointer along the compact rim.
+        if before != self.input.mouse
+            && (self.mode != Mode::Idle
+                || (self.cfg.appearance.material() == Material::Liquid
+                    && self.glass_quality() == GlassQuality::Premium
+                    && self.cfg.appearance.pointer_light
+                    && !self.cfg.appearance.reduced_motion))
+        {
             self.request_frame();
         }
     }
@@ -1592,14 +1723,17 @@ impl App {
     }
     fn update_widgets(&mut self, now: Instant) -> Effects {
         let mut fx = Effects::default();
-        let visible = !(self.fs_hidden || self.user_hidden || self.cfg.general.presentation);
+        let visible = !(self.fs_hidden || self.user_hidden || self.desktop.hidden(&self.cfg.general));
+        let quality = self.glass_quality();
         let ap = &self.cfg.appearance;
         let low = self.cfg.general.lightweight
             || ap.reduced_motion
             || !self.cfg.media.visualizer
             || (self.cfg.general.battery_saver && self.saving);
         if let Some(i) = self.module_index("media") {
-            self.modules[i].music_window(visible && self.widgets.iter().any(|w| w.page == "media"), low);
+            let compact =
+                visible && self.mode == Mode::Idle && self.activity.as_ref().is_some_and(|a| a.page == Some("media"));
+            self.modules[i].music_window(visible && self.widgets.iter().any(|w| w.page == "media"), low, compact);
         }
         self.widgets.retain_mut(|w| {
             let Some((module, _)) =
@@ -1609,12 +1743,19 @@ impl App {
             };
             if w.page == "media" && visible {
                 let skin = module.player_skin(now, ap.reduced_motion).unwrap_or_default();
-                let blur = ap.blur && !self.cfg.general.lightweight && !(self.cfg.general.battery_saver && self.saving);
+                let blur = if ap.material() == Material::Liquid {
+                    quality != GlassQuality::Lite
+                } else {
+                    ap.blur && !self.cfg.general.lightweight && !(self.cfg.general.battery_saver && self.saving)
+                };
                 let result = w.paint(&self.gfx, skin, blur, ap, |p, input, r| {
                     let mut ui = Ui {
+                        desktop: &self.desktop,
                         p,
                         input,
                         fx: &mut fx,
+                        glass_status: "",
+                        glass_effects: (false, false),
                         cfg: &self.cfg,
                         bus: &self.bus,
                         costs: &self.costs,
@@ -1627,9 +1768,12 @@ impl App {
                     };
                     module.draw_widget(&mut ui, r);
                 });
-                if let Err(e) = result {
-                    log!("widget unavailable: {e}");
-                    return false;
+                match result {
+                    Ok(moving) => fx.animate |= moving,
+                    Err(e) => {
+                        log!("widget unavailable: {e}");
+                        return false;
+                    }
                 }
             }
             w.update(if visible && w.page != "media" { module.widget_text() } else { String::new() }, visible);
@@ -1799,9 +1943,7 @@ impl App {
             }
             id if (tray::CMD_SURFACE..tray::CMD_SURFACE + config::Material::OPTIONS.len() as u32).contains(&id) => {
                 let material = config::Material::OPTIONS[(id - tray::CMD_SURFACE) as usize].0;
-                for (section, key, value) in self.cfg.appearance.material_changes(material) {
-                    config::set_value(&section, &key, &value);
-                }
+                config::set_values(&self.cfg.appearance.material_changes(material));
                 self.reload_config();
             }
             tray::CMD_HOVER => config::set_value("general", "expand_on_hover", &b(!self.cfg.general.expand_on_hover)),
@@ -1857,16 +1999,11 @@ impl App {
                 if change {
                     self.refresh_wallpaper();
                 }
-                if self.cfg.general.presentation {
-                    self.peek = None;
-                    self.peek_queue.clear();
-                    if self.mode == Mode::Peek {
-                        self.mode = Mode::Idle;
-                    }
-                }
-                if self.cfg.general.lightweight != self.gfx.gpu.is_none() {
-                    self.switch_rendering(self.cfg.general.lightweight);
-                }
+                self.refresh_desktop(self.page == "settings" && self.mode == Mode::Expanded);
+                self.filter_previews();
+                self.gpu_failed = false;
+                self.preview = None;
+                self.sync_renderer(false);
                 if autostart_changed {
                     sys::set_autostart(self.cfg.general.start_with_windows);
                 }
@@ -2029,6 +2166,7 @@ impl App {
                     self.loc_hook = Some(h);
                 }
                 self.loc_pid = pid;
+                self.refresh_desktop(self.page == "settings" && self.mode == Mode::Expanded);
             }
         }
         if self.cfg.general.monitor == "active" {
@@ -2065,8 +2203,36 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn request_frame(&mut self) {
+        // Time spent asleep is not part of the new animation.
+        if !self.pacer.is_active() {
+            self.last_frame = Instant::now();
+        }
         self.dirty = true;
         self.pacer.start();
+    }
+
+    // Keep the page's natural layout throughout collapse, including the last
+    // few frames that paint it after the target has switched back to idle.
+    fn expanded_height(&self) -> f32 {
+        let content_w = self.cfg.appearance.expanded_width - 2.0 * PAD;
+        let content_h = if self.page == "all" {
+            218.0
+        } else if self.page == HOME {
+            let tiles = (0..self.modules.len())
+                .filter(|&i| self.started[i] && self.modules[i].card() == Some(CardSize::Small))
+                .count();
+            if tiles >= HOME_TILES {
+                HOME_HEIGHT_TALL
+            } else {
+                HOME_HEIGHT
+            }
+        } else {
+            self.module_index(self.page)
+                .map(|i| self.modules[i].page_height(content_w))
+                .unwrap_or(HOME_HEIGHT)
+                .clamp(60.0, WIN_H - MARGIN - HEADER_H - BOTTOM_PAD)
+        };
+        HEADER_H + content_h + BOTTOM_PAD
     }
 
     fn targets(&self) -> Targets {
@@ -2087,26 +2253,8 @@ impl App {
         };
         match self.mode {
             Mode::Expanded => {
-                let content_w = ap.expanded_width - 2.0 * PAD;
-                let content_h = if self.page == "all" {
-                    218.0
-                } else if self.page == HOME {
-                    let tiles = (0..self.modules.len())
-                        .filter(|&i| self.started[i] && self.modules[i].card() == Some(CardSize::Small))
-                        .count();
-                    if tiles >= HOME_TILES {
-                        HOME_HEIGHT_TALL
-                    } else {
-                        HOME_HEIGHT
-                    }
-                } else {
-                    self.module_index(self.page)
-                        .map(|i| self.modules[i].page_height(content_w))
-                        .unwrap_or(HOME_HEIGHT)
-                        .clamp(60.0, WIN_H - MARGIN - HEADER_H - BOTTOM_PAD)
-                };
                 t.w = ap.expanded_width;
-                t.h = HEADER_H + content_h + BOTTOM_PAD;
+                t.h = self.expanded_height();
                 t.r = 34.0;
                 t.ear = 12.0;
                 t.glass = 1.0;
@@ -2176,18 +2324,7 @@ impl App {
         let speed = ap.animation_speed;
         let bounce = ap.bounce;
         let a = &mut self.anim;
-        let grow = t.w > a.w.value + 0.5 || t.h > a.h.value + 0.5;
-        let (resp, damp) = if grow { (0.5 / speed, 1.0 - 0.6 * bounce) } else { (0.3 / speed, 1.0 - 0.15 * bounce) };
-        for s in [&mut a.w, &mut a.h, &mut a.r] {
-            s.set_params(resp, damp);
-        }
-        a.w.set_target(t.w);
-        a.h.set_target(t.h);
-        a.r.set_target(t.r);
-        a.ear.set_target(t.ear);
-        a.glass.set_target(t.glass);
-        a.shown.set_params(0.5 / speed, 1.0 - 0.5 * bounce);
-        a.shown.set_target(if t.shown { 1.0 } else { 0.0 });
+        a.target_shape(&t, speed, bounce);
         a.sec.set_params(0.45 / speed, 1.0 - 0.6 * bounce);
         a.sec.set_target(if t.sec { 1.0 } else { 0.0 });
         let fade = |s: &mut Spring, on: bool, delay: f32| {
@@ -2202,13 +2339,23 @@ impl App {
         fade(&mut a.compact, t.compact, 0.05);
         fade(&mut a.peek, t.peek, 0.08);
         fade(&mut a.exp, t.exp, 0.09);
-        if ap.reduced_motion {
+        // Keep the native effect attached across a banner → page handoff.
+        // The two content fades deliberately have different start times.
+        a.backdrop.set_params(0.27 / speed, 1.);
+        a.backdrop.set_target(if t.exp || t.peek { 1. } else { 0. });
+        a.page_entry.set_params(0.19 / speed, 1.);
+        a.page_entry.set_target(1.);
+        // No invisible entrance animation on a hidden startup. Once fully
+        // concealed, finish the remaining geometry and opacity springs too.
+        if ap.reduced_motion || (!t.shown && a.shown.value == 0.) {
             for s in [&mut a.w, &mut a.h, &mut a.r, &mut a.ear, &mut a.glass, &mut a.shown, &mut a.sec] {
                 s.snap(s.target);
             }
             a.compact.snap(u8::from(t.compact) as f32);
             a.peek.snap(u8::from(t.peek) as f32);
             a.exp.snap(u8::from(t.exp) as f32);
+            a.backdrop.snap(a.backdrop.target);
+            a.page_entry.snap(1.);
         }
     }
 
@@ -2218,20 +2365,41 @@ impl App {
         self.last_frame = now;
         self.dirty = false;
         self.trim_at = None;
-        let shown =
-            !(self.user_hidden || self.fs_hidden || self.cfg.general.presentation) && self.mode != Mode::Expanded;
+        let shown = !(self.user_hidden || self.fs_hidden || self.desktop.hidden(&self.cfg.general))
+            && self.mode != Mode::Expanded;
         if PEEKS_SHOWN.swap(shown, Ordering::Relaxed) != shown {
             self.broadcast(SystemEvent::PeeksShown(shown));
         }
         self.process_timeouts(now);
+        self.refresh_activity();
+        // Retain a warm device across rapid reversals. Only a fully hidden
+        // Adaptive island can release it, after the normal idle trim delay.
+        if self.gfx.gpu.is_none() && !self.gpu_failed && !self.cfg.software_renderer() && !self.can_park() {
+            self.sync_renderer(false);
+        }
         let widget_fx = self.update_widgets(now);
         let widget_moving = widget_fx.animate;
         self.apply_effects(widget_fx);
-        self.refresh_activity();
         self.retarget();
         let moving = self.anim.step(dt);
-        let economy = self.cfg.general.lightweight || (self.cfg.general.battery_saver && self.saving);
-        self.pacer.limit(if self.cfg.general.ultra_light || (economy && !moving) {
+        if self.anim.peek.value <= 0.003
+            || self.peek.is_some()
+            || self.fs_hidden
+            || self.user_hidden
+            || self.desktop.hidden(&self.cfg.general)
+        {
+            self.fading_peek = None;
+        }
+        let liquid = self.cfg.appearance.material() == Material::Liquid;
+        let economy = self.cfg.general.lightweight
+            || (self.cfg.general.battery_saver && self.saving)
+            || (liquid && (self.glass_quality() != GlassQuality::Premium || self.on_battery));
+        let interaction = liquid
+            && self.mode == Mode::Expanded
+            && self.input.mouse.is_some()
+            && !self.cfg.appearance.reduced_motion
+            && self.glass_quality() != GlassQuality::Lite;
+        self.pacer.limit(if economy && !moving && !interaction {
             30
         } else if economy {
             60
@@ -2243,6 +2411,9 @@ impl App {
         // the visible rows of each swap-chain buffer once collapsed.
         let (width, height) = if hidden {
             (1, 1)
+        } else if !moving && self.mode == Mode::Idle && self.anim.shown.value == 0. {
+            // Keep only the activation strip and its offset when parked.
+            (self.win_px.2, ((self.top_offset() + 5.) * self.scale).ceil() as i32)
         } else if self.mode != Mode::Expanded && self.anim.exp.value < 0.001 && self.body_rect().bottom() <= 128. {
             (self.win_px.2, ((132. * self.scale).ceil() as i32).min(self.win_px.3))
         } else {
@@ -2252,7 +2423,7 @@ impl App {
             log!("surface resize failed: {e}");
         }
         let fx = if hidden {
-            self.host.set_backdrop(Rect::default(), 0., 0., false, false);
+            self.host.set_backdrop(Rect::default(), 0., 0., false, crate::host::Backdrop::Frosted, Default::default());
             self.host.visualizer(None);
             Effects::default()
         } else {
@@ -2263,6 +2434,10 @@ impl App {
             if self.started[i] {
                 self.modules[i].set_card_visible(stats_visible, &self.bus, self.cfg.general.lightweight);
             }
+        }
+        if self.preview != fx.glass_preview {
+            self.preview = fx.glass_preview;
+            self.request_frame();
         }
         let animate = fx.animate || widget_moving;
         self.apply_effects(fx);
@@ -2367,19 +2542,33 @@ impl App {
         let body = self.body_rect();
         let scale = self.scale;
         let mut ap = self.cfg.appearance.clone();
-        let liquid = ap.material() == config::Material::Liquid;
+        let liquid = ap.material() == Material::Liquid;
+        let quality = self.glass_quality();
+        if (self.input.down.is_some() || self.input.click.is_some())
+            && self.mode == Mode::Expanded
+            && self.page == "settings"
+        {
+            if let Some(v) = self.preview {
+                ap.glass_blur = v.blur;
+                ap.expanded_opacity = v.opacity;
+                ap.reflections = v.reflections;
+            }
+        }
         if self.cfg.general.auto_theme {
             ap.theme = if (7..19).contains(&unsafe { GetLocalTime() }.wHour) { "frosted" } else { "midnight" }.into();
         }
         if self.cfg.general.lightweight || (self.cfg.general.battery_saver && self.saving) {
             ap.shadow = false;
             ap.glow = false;
-            ap.blur = false;
+            if !liquid {
+                ap.blur = false;
+            }
         }
-        ap.blur &= self.gfx.gpu.is_some();
+        ap.blur &= self.gfx.gpu.is_some() && (!liquid || quality != GlassQuality::Lite);
         let floating = self.top_offset() > 0.0;
         let a_glass = self.anim.glass.value;
-        let media_active = (self.mode == Mode::Expanded && self.page == "media")
+        let media_active = (liquid && body.h > 0.25)
+            || (self.mode == Mode::Expanded && self.page == "media")
             || (self.mode == Mode::Idle
                 && self.activity.as_ref().is_some_and(|a| matches!(a.right, Slot::Bars { .. })));
         let skin = if media_active {
@@ -2392,33 +2581,78 @@ impl App {
         if skin.is_some_and(|s| s.blend < 1.) {
             fx.animate = true;
         }
-        let a_r = self.anim.r.value;
+        let a_r = self.anim.r.value.max(0.).min(body.h * 0.5).min(body.w * 0.5);
+        // Clip, tint and edge lighting use the same reveal, including reversals.
+        let live = if !ap.blur {
+            0.
+        } else if liquid {
+            quality.live_amount(self.anim.backdrop.value)
+        } else {
+            a_glass.clamp(0., 1.)
+        };
+        let bp = Rect::new(body.x * scale, body.y * scale, body.w * scale, body.h * scale);
+        let (light, moving) = self.light.sample(
+            now,
+            body,
+            self.input.mouse,
+            liquid
+                && live > 0.01
+                && !ap.reduced_motion
+                && ((ap.pointer_light && ap.reflections > 0.) || ap.magnetic_controls),
+        );
+        fx.animate |= moving;
+        let glint = if ap.pointer_light { light } else { Default::default() };
+        let ready = self.host.set_backdrop(
+            bp,
+            a_r * scale,
+            live * self.anim.shown.value.clamp(0., 1.),
+            floating,
+            crate::host::Backdrop::for_surface(&ap),
+            glint.edge(body, ap.reflections),
+        );
+        let live = if ready { live } else { 0. };
+        let glass_effects = self.host.glass_effects();
+        let glass_status = if !liquid {
+            "Choose a profile to switch to Liquid Glass."
+        } else if self.cfg.glass_quality() == GlassQuality::Lite {
+            "Software tint keeps the GPU off."
+        } else if quality == GlassQuality::Lite {
+            "Power saver is using the Lite finish."
+        } else if !ready {
+            "Live blur unavailable. Using a darker tint."
+        } else if quality != self.cfg.glass_quality() {
+            "On battery, Premium uses Adaptive glass."
+        } else if quality == GlassQuality::Adaptive {
+            "Live when open. Releases blur when collapsed."
+        } else {
+            "Live in both compact and expanded views."
+        };
         let a_ear = self.anim.ear.value;
-        let a_compact = self.anim.compact.value;
+        let a_compact = self.anim.compact.value * crate::anim::smoothstep(0.55, 1., body.h / ap.notch_height);
         let a_peek = self.anim.peek.value;
+        let banner = self.peek.as_ref().map(|active| &active.peek).or(self.fading_peek.as_ref());
         let a_exp = self.anim.exp.value;
-        let target_h = self.targets().h;
+        let target_h = if a_exp > 0.003 { self.expanded_height() } else { 0. };
         let bubble = self.bubble_rect();
         let secondary = self.secondary.clone();
         let hover_top = self.top_offset();
         let mut bars: Option<(Rect, Color, bool)> = None;
         {
             let mut p = Painter::new(dc.clone(), &self.gfx, &mut self.res, scale, off.x as f32, off.y as f32);
+            if ready {
+                p.magnet = light;
+            }
             p.clear();
             // A fully transparent layered pixel does not receive hover input.
             // Retain the existing 5 DIP activation strip in hidden idle style.
-            if self.gfx.gpu.is_none()
-                && !self.fs_hidden
-                && !self.user_hidden
-                && self.mode == Mode::Idle
-                && self.anim.shown.value < 0.01
+            if self.gfx.gpu.is_none() && !self.fs_hidden && !self.user_hidden && self.mode == Mode::Idle && body.h < 5.
             {
                 p.fill_rect(
                     Rect::new((self.win_w - ap.notch_width) * 0.5, hover_top, ap.notch_width, 5.),
                     Color::black(1. / 255.),
                 );
             }
-            if body.bottom() > 0.25 {
+            if body.h > 0.25 {
                 // shadow
                 if ap.shadow && a_glass > 0.01 {
                     let sr = if floating {
@@ -2441,11 +2675,14 @@ impl App {
                             p.fill_geometry(&g, sec_col);
                         }
                         if liquid {
-                            p.liquid_rim(br, br.w * 0.5, floating, self.accent, None);
+                            p.liquid_rim(br, br.w * 0.5, floating, self.accent, ap.reflections, Default::default());
                         }
                         let input = self.input.clone();
                         let mut ui = Ui {
+                            desktop: &self.desktop,
                             costs: &self.costs,
+                            glass_status,
+                            glass_effects,
                             display: self.display,
                             p: &mut p,
                             input: &input,
@@ -2468,9 +2705,12 @@ impl App {
                 // Desktop text underneath an unblurred panel competes with its labels.
                 let opaque = if ap.blur { ap.expanded_opacity } else { 1.0 };
                 let bg_alpha = lerp(ap.collapsed_opacity, opaque, a_glass);
-                let tint = skin.map_or_else(|| palette::theme_bg(&ap.theme, 1.), |s| s.tint);
+                let mut tint = skin.map_or_else(|| palette::theme_bg(&ap.theme, 1.), |s| s.tint);
+                if let Some(peek) = banner {
+                    tint = tint.lerp(peek.accent, a_peek * 0.42);
+                }
                 let bg_color = if liquid {
-                    gfx::liquid_surface(tint, lerp(ap.collapsed_opacity, ap.expanded_opacity, a_exp), ap.blur)
+                    gfx::liquid_surface(tint, lerp(ap.collapsed_opacity, ap.expanded_opacity, a_exp), live)
                 } else if let Some(s) = skin {
                     s.surface(ap.blur, ap.expanded_opacity).with_a(if ap.blur {
                         lerp(ap.collapsed_opacity, s.surface(true, ap.expanded_opacity).a, a_exp)
@@ -2486,13 +2726,7 @@ impl App {
                     p.fill_geometry(&g, bg_color);
                 }
                 if liquid {
-                    p.liquid_rim(
-                        body,
-                        a_r,
-                        floating,
-                        tint,
-                        if ap.blur && !ap.reduced_motion { self.input.mouse } else { None },
-                    );
+                    p.liquid_rim(body, a_r, floating, tint, ap.reflections, glint);
                 } else if let Some(s) = skin {
                     s.rim(&p, body, a_r, floating, a_exp.max(a_compact * 0.55));
                 }
@@ -2514,7 +2748,10 @@ impl App {
                 p.push_clip(body);
                 let input = self.input.clone();
                 let mut ui = Ui {
+                    desktop: &self.desktop,
                     costs: &self.costs,
+                    glass_status,
+                    glass_effects,
                     display: self.display,
                     p: &mut p,
                     input: &input,
@@ -2535,34 +2772,38 @@ impl App {
                 }
                 // peek banner
                 if a_peek > 0.003 {
-                    if let Some(pk) = &self.peek {
-                        ui.p.alpha = a_peek;
-                        let s = 0.92 + 0.08 * a_peek;
+                    if let Some(pk) = banner {
+                        let w = (ap.notch_width + 150.).max(360.).min(ap.expanded_width);
+                        let h = ap.notch_height + 46.;
+                        let fit = (body.w / w).min(body.h / h).clamp(0., 1.);
+                        ui.p.alpha = a_peek * crate::anim::smoothstep(0.65, 0.97, fit);
+                        let s = (0.92 + 0.08 * a_peek).min(fit);
                         ui.p.set_local(s, body.cx(), body.y, 0.0, 0.0);
-                        ui.interactive = a_peek > 0.9;
-                        draw_peek(&mut ui, body, &pk.peek);
+                        ui.interactive = self.mode == Mode::Peek && a_peek > 0.9;
+                        if ui.p.alpha > 0.003 {
+                            draw_peek(&mut ui, Rect::new(body.cx() - w * 0.5, body.y, w, h), pk);
+                        }
                         ui.p.reset_local();
                     }
                 }
-                // expanded
-                if a_exp > 0.003 {
-                    ui.p.alpha = a_exp;
-                    let s = 0.94 + 0.06 * a_exp;
-                    ui.p.set_local(s, body.cx(), body.y, 0.0, 0.0);
+                // Fit the outgoing and incoming page inside the *visible*
+                // glass. Do not reflow controls against a rapidly shrinking rect.
+                let tw = ap.expanded_width;
+                let (s, opacity) = page_transition(body, tw, target_h, a_exp);
+                let switching = self.mode == Mode::Expanded && self.anim.page_entry.value < 1. && a_exp > 0.97;
+                if opacity > 0.003 || switching {
+                    ui.p.alpha = if switching { a_exp } else { opacity };
+                    if !switching {
+                        ui.p.set_local(s, body.cx(), body.y, 0.0, 0.0);
+                    }
                     ui.interactive = a_exp > 0.97
                         && self.mode == Mode::Expanded
                         && (body.w - ap.expanded_width).abs() < 2.0
                         && (body.h - target_h).abs() < 2.0;
-                    let tw = self.cfg.appearance.expanded_width;
-                    let full = Rect::new(
-                        body.cx() - tw * 0.5,
-                        body.y,
-                        tw,
-                        if self.mode == Mode::Expanded { target_h } else { body.h.max(HEADER_H + BOTTOM_PAD + 60.0) },
-                    );
+                    let full = Rect::new(body.cx() - tw * 0.5, body.y, tw, target_h);
                     draw_expanded(
                         &mut ui,
-                        full,
+                        PageLayout { full, scale: s, opacity, entry: self.anim.page_entry.value },
                         &mut self.modules,
                         &self.started,
                         self.page,
@@ -2575,6 +2816,7 @@ impl App {
                 p.pop_clip();
             }
         }
+
         if let Err(e) = self.host.end_draw() {
             log!("EndDraw failed: {e}");
             self.recover_device();
@@ -2593,19 +2835,6 @@ impl App {
             _ => self.host.visualizer(None),
         }
 
-        // blur behind the notch body
-        let s = self.scale;
-        let bp = Rect::new(body.x * s, body.y * s, body.w * s, body.h.max(0.0) * s);
-        let blur = if !ap.blur {
-            0.
-        } else if liquid {
-            1.
-        } else {
-            a_glass
-        };
-        let floating = self.top_offset() > 0.0;
-        self.host.set_backdrop(bp, a_r * s, blur * self.anim.shown.value, floating, liquid);
-
         if self.mode == Mode::Expanded && self.page == HOME && !self.fs_hidden {
             let st = unsafe { GetLocalTime() };
             self.clock_min = st.wMinute;
@@ -2613,17 +2842,65 @@ impl App {
         fx
     }
 
+    fn glass_quality(&self) -> GlassQuality {
+        self.cfg
+            .glass_quality()
+            .powered(self.cfg.general.battery_saver && self.on_battery, self.cfg.general.battery_saver && self.saving)
+    }
+
+    fn can_park(&self) -> bool {
+        self.cfg.appearance.material() == Material::Liquid
+            && self.glass_quality() != GlassQuality::Premium
+            && self.mode == Mode::Idle
+            && !self.hovering
+            && self.anim.shown.value == 0.
+            && !self.targets().shown
+            && !self.widgets.iter().any(|w| w.page == "media")
+    }
+
+    fn sync_renderer(&mut self, idle: bool) {
+        let parked = (idle || self.gfx.gpu.is_none()) && self.can_park();
+        let software = self.cfg.software_renderer() || parked;
+        if software != self.gfx.gpu.is_none() && (software || !self.gpu_failed) {
+            self.switch_rendering(software);
+            self.request_frame();
+        }
+        self.gfx.set_budget(
+            self.cfg.general.lightweight
+                || (self.cfg.appearance.material() == Material::Liquid
+                    && self.glass_quality() != GlassQuality::Premium),
+        );
+    }
+
     fn switch_rendering(&mut self, software: bool) {
         crate::window::renderer_style(self.hwnd, software);
-        match render_backend(self.hwnd, software) {
+        // UpdateLayeredWindow changes the actual HWND size to match the small
+        // parked buffer. A composition visual cannot extend past that HWND,
+        // even when its swap chain and hit-test region are already full size.
+        let restore = if !software {
+            let (_, _, w, h) = self.win_px;
+            unsafe {
+                SetWindowPos(self.hwnd, None, 0, 0, w.max(1), h.max(1), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+            }
+        } else {
+            Ok(())
+        };
+        match restore.and_then(|_| render_backend(self.hwnd, software)) {
             Ok((gfx, res, host)) => {
+                for widget in &mut self.widgets {
+                    widget.invalidate();
+                }
                 self.host = host;
+                if self.debug {
+                    log!("renderer: software={software}");
+                }
                 self.res = res;
                 self.gfx = gfx;
                 self.region = None;
             }
             Err(e) => {
                 crate::window::renderer_style(self.hwnd, !software);
+                self.gpu_failed = !software;
                 log!("renderer change failed: {e}");
             }
         }
@@ -2632,12 +2909,27 @@ impl App {
         for w in &mut self.widgets {
             w.invalidate();
         }
-        if self.gfx.recreate_devices().is_ok() {
-            self.gfx.set_budget(self.cfg.general.lightweight);
-            let _ = self.host.set_rendering_device(self.hwnd, &self.gfx);
-            if let Ok(r) = self.host.resource_target(&self.gfx).and_then(|target| Res::new(&self.gfx, target)) {
+        let restored = self
+            .gfx
+            .recreate_devices()
+            .and_then(|_| self.host.set_rendering_device(self.hwnd, &self.gfx))
+            .and_then(|_| self.host.resource_target(&self.gfx))
+            .and_then(Res::new);
+        match restored {
+            Ok(r) => {
                 self.res = r;
+                self.gfx.set_budget(
+                    self.cfg.general.lightweight
+                        || (self.cfg.appearance.material() == Material::Liquid
+                            && self.glass_quality() != GlassQuality::Premium),
+                );
             }
+            Err(e) if self.gfx.gpu.is_some() => {
+                log!("GPU recovery failed, using Lite: {e}");
+                self.gpu_failed = true;
+                self.switch_rendering(true);
+            }
+            Err(e) => log!("software surface recovery failed: {e}"),
         }
         self.request_frame();
     }
@@ -2646,6 +2938,15 @@ impl App {
 // ---------------------------------------------------------------------------
 // Drawing helpers (free functions to keep borrows simple)
 // ---------------------------------------------------------------------------
+
+fn page_transition(body: Rect, width: f32, height: f32, fade: f32) -> (f32, f32) {
+    if fade <= 0.003 || height <= 0. || width <= 0. {
+        return (0., 0.);
+    }
+    let fit = (body.w / width).min(body.h / height).clamp(0., 1.);
+    let opacity = fade * crate::anim::smoothstep(0.72, 0.97, fit);
+    (fit.min(0.94 + 0.06 * fade), opacity)
+}
 
 fn draw_compact(
     ui: &mut Ui,
@@ -2668,7 +2969,14 @@ fn draw_compact(
         draw_slot(ui, &a.left, lr, lw, true, bars);
         draw_slot(ui, &a.right, rr, rw, false, bars);
         right_edge = body.right() - wing - 4.0;
-        if let Slot::Bars { title, .. } = &a.right {
+        if let Slot::Bars { title, progress, .. } = &a.right {
+            if let Some(fraction) = progress {
+                let inset = h * 0.58;
+                let line = Rect::new(body.x + inset, body.y + h - 3.3, body.w - 2. * inset, 1.6);
+                if line.w > 1. {
+                    ui.progress(line, *fraction, ui.accent);
+                }
+            }
             let dots = indicators.iter().filter(|i| i.dot).count() as f32;
             let label = Rect::new(lr.right() + 10., body.y, (right_edge - dots * 10. - lr.right() - 17.).max(1.), h);
             ui.p.text(title, label, &TextStyle::new((base_h * 0.39).clamp(10., 14.), palette::TEXT).medium());
@@ -2752,7 +3060,7 @@ pub fn battery_color(level: f32, charging: bool) -> Color {
 
 fn draw_peek(ui: &mut Ui, body: Rect, pk: &Peek) {
     let top = body.y + 10.0;
-    let inner = Rect::new(body.x + 18.0, top + 6.0, body.w - 36.0, body.h - top - 16.0);
+    let inner = Rect::new(body.x + 18.0, top + 6.0, body.w - 36.0, body.h - 26.0);
     let is = (inner.h).min(44.0);
     let ir = Rect::new(inner.x, inner.cy() - is * 0.5, is, is);
     match &pk.image {
@@ -2881,15 +3189,23 @@ fn draw_directory(ui: &mut Ui, r: Rect, modules: &[Box<dyn Module>], started: &[
     }
 }
 
+struct PageLayout {
+    full: Rect,
+    scale: f32,
+    opacity: f32,
+    entry: f32,
+}
+
 fn draw_expanded(
     ui: &mut Ui,
-    full: Rect,
+    layout: PageLayout,
     modules: &mut [Box<dyn Module>],
     started: &[bool],
     page: ModuleId,
     indicators: &[Indicator],
     pinned: bool,
 ) {
+    let full = layout.full;
     let hy_ind = full.y + 10.0;
     let ts_ind = 30.0;
     let mut x = full.x + PAD;
@@ -3014,6 +3330,17 @@ fn draw_expanded(
         }
     }
 
+    // Only draw the new page. The tab row stays put and outgoing controls
+    // cannot handle clicks while the incoming page settles.
+    if layout.opacity <= 0.003 {
+        return;
+    }
+    if layout.entry < 1. {
+        let t = layout.entry.clamp(0., 1.);
+        ui.p.alpha = layout.opacity * (0.22 + 0.78 * t);
+        ui.p.set_local(layout.scale * (0.985 + 0.015 * t), full.cx(), full.y, 0., 5. * (1. - t));
+        ui.interactive &= t > 0.95;
+    }
     let content = Rect::new(full.x + PAD, full.y + HEADER_H, full.w - 2.0 * PAD, full.h - HEADER_H - BOTTOM_PAD);
     if page == "all" {
         draw_directory(ui, content, modules, started);
@@ -3036,7 +3363,7 @@ fn draw_expanded(
 }
 
 fn draw_home(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>], started: &[bool]) {
-    if ui.cfg.general.presentation {
+    if ui.desktop.hidden(&ui.cfg.general) {
         draw_clock_card(ui, r);
         return;
     }
@@ -3092,7 +3419,7 @@ fn draw_clock_card(ui: &mut Ui, r: Rect) {
     );
     ui.p.text(&date, Rect::new(inner.x, inner.y + 52.0, inner.w, 20.0), &TextStyle::new(13.0, palette::TEXT_DIM));
     let hint = Rect::new(inner.x, inner.bottom() - 20.0, inner.w, 20.0);
-    if ui.cfg.general.presentation {
+    if ui.desktop.hidden(&ui.cfg.general) {
         return;
     }
     if ui.cfg.modules.weather && !ui.cfg.general.ultra_light {
@@ -3291,5 +3618,53 @@ fn leak_page(p: &str) -> ModuleId {
         "tools" => "tools",
         "settings" => "settings",
         _ => HOME,
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    #[test]
+    fn reveal_and_reverse_keep_content_inside_the_glass() {
+        for top in [0., 16.] {
+            for fps in [30, 60, 120] {
+                let mut anim = Anim::new(265., 32.);
+                anim.w.snap(265.);
+                anim.h.snap(32.);
+                let mut peak = 0f32;
+                for (open, frames) in [(true, fps / 6), (false, fps / 12), (true, fps * 2), (false, fps * 2)] {
+                    let t = Targets {
+                        w: if open { 709. } else { 265. },
+                        h: if open { 406. } else { 32. },
+                        r: if open { 34. } else { 11.5 },
+                        ear: if top > 0. { 0. } else { 12. },
+                        glass: if open { 1. } else { 0. },
+                        compact: false,
+                        peek: false,
+                        exp: open,
+                        shown: open,
+                        sec: false,
+                    };
+                    for _ in 0..frames {
+                        anim.target_shape(&t, 1., 0.7);
+                        anim.step(1. / fps as f32);
+                        let r = anim.bounds(805., 520., top);
+                        assert_eq!(r.y, top);
+                        assert_eq!(r.cx(), 402.5);
+                        peak = peak.max(r.h);
+                        let (scale, opacity) = page_transition(r, 709., 406., 1.);
+                        assert!(scale * 709. <= r.w + 0.001 && scale * 406. <= r.h + 0.001);
+                        if r.h < 275. {
+                            assert_eq!(opacity, 0.);
+                        }
+                    }
+                    if frames == fps * 2 {
+                        assert_eq!(anim.bounds(805., 520., top).h, if open { 406. } else { 0. });
+                    }
+                }
+                assert!((406.0..420.).contains(&peak));
+            }
+        }
     }
 }

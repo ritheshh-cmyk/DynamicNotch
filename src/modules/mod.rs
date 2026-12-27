@@ -62,6 +62,7 @@ pub enum Slot {
     Bars {
         title: String,
         playing: bool,
+        progress: Option<f32>,
     },
     /// Circular progress 0..1 (None = indeterminate spinner).
     Ring(Option<f32>, Color),
@@ -200,10 +201,19 @@ pub enum CardSize {
     Small,
 }
 
+/// In-memory slider values. Persist only on pointer release.
+#[derive(Clone, Copy, PartialEq)]
+pub struct GlassPreview {
+    pub blur: f32,
+    pub opacity: f32,
+    pub reflections: f32,
+}
+
 /// Requests a module (or the UI) makes to the app shell.
 #[derive(Default)]
 pub struct Effects {
     pub stats_visible: bool,
+    pub glass_preview: Option<GlassPreview>,
     pub reload: bool,
     pub peeks: Vec<Peek>,
     pub open_page: Option<ModuleId>,
@@ -220,6 +230,8 @@ pub struct Effects {
     pub drag_files: Option<Vec<String>>,
     /// Update Focus Mode peek-suppression state.
     pub focus_mode: Option<bool>,
+    pub snooze_minutes: Option<u16>,
+    pub capture_active: Option<bool>,
     /// Cross-module commands queued for the shell to dispatch (`(verb, args)`).
     pub commands: Vec<(String, Vec<String>)>,
 }
@@ -301,7 +313,7 @@ pub trait Module {
     fn player_skin(&self, now: Instant, reduced: bool) -> Option<media::Skin> {
         None
     }
-    fn music_window(&mut self, visible: bool, low: bool) {}
+    fn music_window(&mut self, visible: bool, low: bool, compact: bool) {}
     fn draw_widget(&mut self, ui: &mut Ui, r: Rect) {}
     fn widget_text(&self) -> String {
         String::new()

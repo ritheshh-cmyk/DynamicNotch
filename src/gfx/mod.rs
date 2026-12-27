@@ -7,8 +7,86 @@
 pub mod icons;
 pub mod image;
 
+use crate::anim::Spring;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+#[derive(Clone, Copy, Default)]
+pub struct Reflection {
+    x: f32,
+    y: f32,
+    amount: f32,
+}
+
+impl Reflection {
+    pub fn edge(self, body: Rect, strength: f32) -> crate::host::Edge {
+        let dx = ((self.x - body.cx()) / body.w.max(1.)).clamp(-0.5, 0.5);
+        let dy = ((self.y - body.cy()) / body.h.max(1.)).clamp(-0.5, 0.5);
+        crate::host::Edge { strength, tilt: (dx * self.amount, dy * self.amount) }
+    }
+
+    /// Pull only the painted button towards the pointer. Ease continuously
+    /// to zero at the perimeter of its influence and cap travel below 2 DIPs.
+    pub fn attract(self, r: Rect) -> Rect {
+        if self.amount <= 0. || r.w > 160. || r.h > 64. {
+            return r;
+        }
+        let dx = self.x - r.cx();
+        let dy = self.y - r.cy();
+        let distance = (dx * dx + dy * dy).sqrt();
+        let range = (r.w.min(r.h) * 1.4).clamp(30., 60.);
+        let gain = 0.11 * self.amount * (1. - distance / range).max(0.);
+        r.translate(dx * gain, dy * gain)
+    }
+}
+
+/// Move the light inside the lens, leaving the outer silhouette and hit targets fixed.
+pub struct GlassLight {
+    pos: [Spring; 2],
+    strength: Spring,
+    last: std::time::Instant,
+}
+impl Default for GlassLight {
+    fn default() -> Self {
+        Self {
+            pos: [Spring::new(0., 0.19, 0.91); 2],
+            strength: Spring::unit(0., 0.2, 1.),
+            last: std::time::Instant::now(),
+        }
+    }
+}
+impl GlassLight {
+    pub fn sample(
+        &mut self,
+        now: std::time::Instant,
+        body: Rect,
+        pointer: Option<(f32, f32)>,
+        enabled: bool,
+    ) -> (Reflection, bool) {
+        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(1. / 30.);
+        self.last = now;
+        if !enabled {
+            self.strength.snap(0.);
+            return (Reflection::default(), false);
+        }
+        if let Some((x, y)) = pointer.filter(|&(x, y)| body.contains(x, y)) {
+            for (s, v) in self.pos.iter_mut().zip([x, y]) {
+                if self.strength.value == 0. {
+                    s.snap(v);
+                }
+                s.set_target(v);
+            }
+            self.strength.set_target(1.);
+        } else {
+            self.strength.set_target(0.);
+        }
+        let moving = self.strength.step(dt) | self.pos[0].step(dt) | self.pos[1].step(dt);
+        (
+            Reflection { x: self.pos[0].value, y: self.pos[1].value, amount: self.strength.value },
+            moving && (self.strength.target > 0. || self.strength.value > 0.),
+        )
+    }
+}
 
 use windows::core::{Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
@@ -47,8 +125,15 @@ impl Hardware {
 pub struct Gfx {
     pub gpu: Option<Hardware>,
     pub d2d_factory: ID2D1Factory1,
-    pub dwrite: IDWriteFactory,
-    pub fonts: FontNames,
+    text: std::cell::OnceCell<TextEngine>,
+}
+
+/// Don't enumerate installed fonts or create typography for the hidden
+/// five-pixel activation strip. All surfaces on the same device share this.
+struct TextEngine {
+    dwrite: IDWriteFactory,
+    fonts: FontNames,
+    tnum: Option<IDWriteTypography>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,12 +150,27 @@ impl Gfx {
             let opts = D2D1_FACTORY_OPTIONS { debugLevel: D2D1_DEBUG_LEVEL_NONE };
             let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts))?;
             let gpu = if software { None } else { Some(Hardware::new(&d2d_factory)?) };
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let fonts = pick_fonts(&dwrite);
-            Ok(Self { gpu, d2d_factory, dwrite, fonts })
+            Ok(Self { gpu, d2d_factory, text: Default::default() })
         }
     }
 
+    fn text(&self) -> Option<&TextEngine> {
+        if self.text.get().is_none() {
+            unsafe {
+                let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED).ok()?;
+                let fonts = pick_fonts(&dwrite);
+                let tnum = dwrite.CreateTypography().ok();
+                if let Some(t) = &tnum {
+                    let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
+                        nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                        parameter: 1,
+                    });
+                }
+                let _ = self.text.set(TextEngine { dwrite, fonts, tnum });
+            }
+        }
+        self.text.get()
+    }
     pub fn set_budget(&self, lightweight: bool) {
         // Bound the Direct2D effect texture cache. Zero restores device defaults.
         unsafe {
@@ -138,13 +238,11 @@ unsafe fn create_d3d_device() -> Result<ID3D11Device> {
 }
 
 fn pick_fonts(dwrite: &IDWriteFactory) -> FontNames {
+    let mut coll = None;
+    let _ = unsafe { dwrite.GetSystemFontCollection(&mut coll, false) };
     let exists = |name: &str| -> bool {
         unsafe {
-            let mut coll = None;
-            if dwrite.GetSystemFontCollection(&mut coll, false).is_err() {
-                return false;
-            }
-            let Some(coll) = coll else { return false };
+            let Some(coll) = &coll else { return false };
             let mut idx = 0u32;
             let mut found = BOOL(0);
             let w = wide(name);
@@ -280,7 +378,6 @@ pub struct Res {
     formats: HashMap<FmtKey, Fmt>,
     layouts: Vec<Option<CachedLayout>>,
     bitmaps: HashMap<u64, CachedBitmap>,
-    tnum: Option<IDWriteTypography>,
     shadow: Option<ID2D1Bitmap>,
     /// Tessellated shapes kept on the GPU (see `Painter::fill_cached`).
     realizations: std::cell::RefCell<HashMap<RKey, (ID2D1GeometryRealization, u64)>>,
@@ -300,23 +397,16 @@ pub fn uq(v: i32) -> f32 {
 }
 
 impl Res {
-    pub fn new(gfx: &Gfx, dc: ID2D1RenderTarget) -> Result<Self> {
+    pub fn new(dc: ID2D1RenderTarget) -> Result<Self> {
         unsafe {
             let brush = dc.CreateSolidColorBrush(&d2c(Color::white(1.0)), None)?;
-            let tnum = gfx.dwrite.CreateTypography().ok();
-            if let Some(t) = &tnum {
-                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
-                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                    parameter: 1,
-                });
-            }
+
             Ok(Self {
                 dc,
                 brush,
                 formats: HashMap::new(),
                 layouts: (0..128).map(|_| None).collect(),
                 bitmaps: HashMap::new(),
-                tnum,
                 shadow: None,
                 realizations: std::cell::RefCell::new(HashMap::new()),
                 frame: 0,
@@ -367,6 +457,7 @@ impl Res {
 
     unsafe fn create_format(gfx: &Gfx, font: Font, size: f32, weight: u16) -> Option<Fmt> {
         {
+            let gfx = gfx.text()?;
             let family = match font {
                 Font::Text => &gfx.fonts.text,
                 Font::Display => &gfx.fonts.display,
@@ -434,6 +525,7 @@ pub struct Painter<'a> {
     res: &'a mut Res,
     /// Global opacity multiplier for everything drawn.
     pub alpha: f32,
+    pub magnet: Reflection,
     /// Device scale (pixels per logical unit) — used for pixel snapping.
     pub scale: f32,
     base: Matrix3x2,
@@ -450,7 +542,7 @@ impl<'a> Painter<'a> {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let dc1 = dc.cast::<ID2D1DeviceContext1>().ok();
-        Self { dc, gfx, res, alpha: 1.0, scale, base, local: Matrix3x2::identity(), dc1 }
+        Self { dc, gfx, res, alpha: 1.0, magnet: Default::default(), scale, base, local: Matrix3x2::identity(), dc1 }
     }
 
     #[allow(dead_code)]
@@ -540,31 +632,62 @@ impl<'a> Painter<'a> {
 
     /// A clear inner bevel with a highlight that follows pointer input.
     /// No timer or desktop capture is needed for a resting surface.
-    pub fn liquid_rim(&self, body: Rect, radius: f32, floating: bool, tint: Color, pointer: Option<(f32, f32)>) {
-        if body.w < 6. || body.h < 5. {
+    pub fn liquid_rim(
+        &self,
+        body: Rect,
+        radius: f32,
+        floating: bool,
+        tint: Color,
+        reflections: f32,
+        light: Reflection,
+    ) {
+        if body.w < 6. || body.h < 5. || reflections <= 0. {
             return;
         }
         let r = radius.min(body.h * 0.5).min(body.w * 0.5).max(0.);
         let shape = if floating { body } else { Rect::new(body.x, body.y - r, body.w, body.h + r) };
         self.push_clip(body);
-        self.tint(shape, r, tint.lerp(Color::white(1.), 0.23).with_a(0.16), Color::white(0.015));
-        let width = (r * 0.2).clamp(1.8, 7.);
-        self.stroke_rounded(shape.inset(width * 0.5), (r - width * 0.5).max(0.), width, Color::white(0.052));
-        self.stroke_rounded(shape.inset(width), (r - width).max(0.), 1., Color::black(0.125));
-        self.glass_edge(shape.inset(0.65), (r - 0.65).max(0.), 1.18);
-        self.stroke_rounded(shape.inset(1.65), (r - 1.65).max(0.), 0.85, Color::white(0.115));
-        if let Some((x, y)) = pointer.filter(|&(x, y)| body.contains(x, y)) {
+        let strength = reflections.clamp(0., 1.);
+        let x = light.x.clamp(body.x, body.right());
+        let y = light.y.clamp(body.y, body.bottom());
+        let (dx, dy) = light.edge(body, strength).tilt;
+        self.tint(shape, r, tint.lerp(Color::white(1.), 0.23).with_a(0.22 * strength), Color::white(0.018 * strength));
+        let width = (r * 0.22).clamp(1.8, 7.);
+        self.stroke_rounded(
+            shape.inset(width * 0.5),
+            (r - width * 0.5).max(0.),
+            width,
+            tint.lerp(Color::white(1.), 0.7).with_a(0.08 * strength),
+        );
+        self.stroke_rounded(
+            shape.inset(width).translate(-dx * 2., -dy * 2.),
+            (r - width).max(0.),
+            1.,
+            Color::black(0.19 * strength),
+        );
+        self.glass_edge(shape.inset(0.65), (r - 0.65).max(0.), 1.37 * strength);
+        self.stroke_rounded(
+            shape.inset(1.85).translate(dx * 1.9, dy * 1.9),
+            (r - 1.85).max(0.),
+            0.85,
+            Color::white(0.16 * strength),
+        );
+        if light.amount > 0.002 {
             // Light travels along the rim, never across text or control icons.
-            let stops = [(0., 0.67), (0.44, 0.24), (1., 0.)]
-                .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: d2c(Color::white(a * self.alpha)) });
+            let stops = [(0., 0.86), (0.44, 0.34), (1., 0.)].map(|(position, a)| D2D1_GRADIENT_STOP {
+                position,
+                color: d2c(Color::white(1.)
+                    .lerp(tint, 0.24 * position)
+                    .with_a(a * self.alpha * strength * light.amount)),
+            });
             unsafe {
                 if let Ok(stops) = self.dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
                 {
                     let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
                         center: v2(x, y),
                         gradientOriginOffset: v2(0., 0.),
-                        radiusX: 116.,
-                        radiusY: 85.,
+                        radiusX: 122. + body.w * 0.16,
+                        radiusY: 88. + body.h * 0.48,
                     };
                     if let Ok(light) = self.dc.CreateRadialGradientBrush(&props, None, &stops) {
                         let radius = (r - 1.35).max(0.);
@@ -803,7 +926,8 @@ impl<'a> Painter<'a> {
             return None;
         }
         unsafe {
-            let layout = gfx.dwrite.CreateTextLayout(&text, &fmt.format, max_w.max(1.0), max_h.max(1.0)).ok()?;
+            let engine = gfx.text()?;
+            let layout = engine.dwrite.CreateTextLayout(&text, &fmt.format, max_w.max(1.0), max_h.max(1.0)).ok()?;
             let _ = layout.SetTextAlignment(match style.align {
                 Align::Start => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -828,7 +952,7 @@ impl<'a> Painter<'a> {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             }
             if matches!(style.font, Font::Display | Font::Mono) {
-                if let Some(t) = &self.res.tnum {
+                if let Some(t) = &engine.tnum {
                     let _ = layout.SetTypography(t, DWRITE_TEXT_RANGE { startPosition: 0, length: text.len() as u32 });
                 }
             }
@@ -1196,9 +1320,10 @@ impl PathBuilder {
 
 /// Keep dark glass legible over bright desktops. The software path uses
 /// stronger tint because it cannot filter the background behind text.
-pub fn liquid_surface(tint: Color, opacity: f32, live: bool) -> Color {
-    let alpha = if live { (0.28 + opacity * 0.32).clamp(0.45, 0.60) } else { 0.91 };
-    Color::hex(0x050912).lerp(tint, 0.18).with_a(alpha)
+pub fn liquid_surface(tint: Color, opacity: f32, live: f32) -> Color {
+    let opacity = opacity.clamp(0.2, 1.);
+    let alpha = crate::anim::lerp(0.77 + 0.18 * opacity, 0.27 + 0.53 * opacity * opacity, live.clamp(0., 1.));
+    Color::hex(0x050912).lerp(tint, 0.26).with_a(alpha)
 }
 
 /// Notch silhouette: flush with the top edge, concave "ears" where it meets
@@ -1228,4 +1353,44 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
         }
         b.close();
     })
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+    #[test]
+    fn magnetic_travel_is_bounded_and_does_not_move_distant_controls() {
+        let rect = Rect::centered(80., 50., 60., 60.);
+        for offset in -150i32..=150 {
+            let light = Reflection { x: 80. + offset as f32, y: 50., amount: 1. };
+            let moved = light.attract(rect);
+            assert!((moved.cx() - rect.cx()).abs() < 2.);
+            if offset.abs() >= 60 {
+                assert_eq!(moved, rect);
+            }
+        }
+        assert_eq!(Reflection::default().attract(rect), rect);
+    }
+
+    #[test]
+    fn reflection_sleeps_after_pointer_stops_and_on_reduced_motion() {
+        let mut light = GlassLight::default();
+        let body = Rect::new(0., 0., 600., 400.);
+        let mut now = std::time::Instant::now();
+        for pointer in [Some((10., 20.)), Some((480., 310.)), None] {
+            let mut frames = 0;
+            loop {
+                now += std::time::Duration::from_millis(16);
+                let (p, moving) = light.sample(now, body, pointer, true);
+                frames += 1;
+                assert!(frames < 60);
+                if !moving {
+                    assert_eq!(p.amount, if pointer.is_some() { 1. } else { 0. });
+                    break;
+                }
+            }
+        }
+        let (p, active) = light.sample(now, body, Some((24., 20.)), false);
+        assert!(!active && p.amount == 0.);
+    }
 }

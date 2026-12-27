@@ -309,7 +309,12 @@ impl Devices {
         let on = ui.cfg.general.quiet_hours;
         if ui.pill_button(
             line(269.0, 29.0),
-            if on { "Quiet hours  ·  10 pm – 7 am  ·  On" } else { "Quiet hours  ·  10 pm – 7 am  ·  Off" },
+            &format!(
+                "Quiet hours  ·  {:02}:00 – {:02}:00  ·  {}",
+                ui.cfg.general.quiet_start,
+                ui.cfg.general.quiet_end,
+                if on { "On" } else { "Off" }
+            ),
             None,
             style,
         ) {

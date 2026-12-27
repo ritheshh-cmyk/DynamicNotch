@@ -100,14 +100,23 @@ Windows 10 version 1903 or later is required. Windows 11 is recommended for fros
 
 To update, quit the notch from the tray and run the new installer or replace the portable exe. To uninstall, use **Windows Settings > Apps > Installed apps**. Portable users can turn off Start with Windows, quit and remove the extracted folder. Both methods keep your profile in `%APPDATA%\DynamicNotch`.
 
-## Using version 0.3.0
+## Using version 0.7.0
 
 ### Set up your workspace
 
 - **Settings > More** opens independent Music, Timer and Notes windows. Drag the title bars to move them, then use the same button or the window’s close button to dismiss one. The three windows share the main app’s data and message loop.
 - **Navigation** lets you choose a preset and order up to six shortcuts. Pin a page, then hold **Alt** and drag to reposition the panel. Unpin to dock it again.
-- **Appearance** offers shapes, a border, accent colors, gradients, day and night themes and a wallpaper accent. The wallpaper option samples the cached Windows wallpaper locally. A fixed gradient takes precedence over the wallpaper tint. Opacity applies when blur is available.
+- **Appearance** offers shapes, a border, accent colors, gradients, day and night themes and a wallpaper accent. The wallpaper option samples the cached Windows wallpaper locally. A fixed gradient takes precedence over the wallpaper tint. Liquid Glass also supports opacity adjustments with software rendering.
 - **Presentation mode** hides activity previews, peeks and detached windows. You can still open individual pages. Enable gestures to control volume with the wheel, cycle activities with Shift + wheel or toggle playback with a middle click.
+
+### Smart Desktop
+
+Open **Settings > More > Smart Desktop**. These rules affect DynamicNotch only. The defaults keep automatic rules off.
+
+- **Snooze** pauses routine banners for 15, 30 or 60 minutes. **Resume** ends that snooze. Restarting the app clears it. Focus mode and scheduled hours remain independent.
+- **Daily quiet hours** uses local time. Choose the start and end hours with **−** and **+**. The default window runs from 22:00 through 06:59 when enabled. The Devices shortcut uses the same schedule.
+- **Quiet while mic or camera is in use** uses the existing Windows privacy indicator. It needs the Privacy module and is unavailable in Ultra-light mode. Urgent alerts such as timers and privacy warnings bypass quiet hours and snooze.
+- **Private apps** hides activity previews, banners, Home cards and floating windows while a listed program is in front. Switch to a program, return to the notch and click **Add app**. Up to 32 executable names can be saved. All windows with the same executable name share the rule. Individual pages you open or pin can still show content. Manual Presentation mode stays on until you turn it off.
 
 ### Changing the glass
 
@@ -117,16 +126,36 @@ Open **Settings > Style > Surface** or right-click the island and choose **Surfa
 - **Frosted** keeps the original soft background blur.
 - **Liquid Glass** shows more of the live desktop through the notch, expanded pages and detached music window. A clearer, more saturated band of the live background follows the curved edge. The effect does not warp desktop pixels. The highlight follows the pointer unless Reduce motion is on. Windows without the edge effect retain the tint and reflections.
 
-For the full effect, enable **Floating island** and turn off Lightweight and Ultra-light. **Settings > More > Appearance** adjusts opacity. Lightweight mode and battery saving keep a darker, inexpensive Liquid Glass finish without the live background filters. Switching back restores the full effect. The app never needs a screenshot to draw the material.
+Open **Settings > Style > Glass settings**. Selecting a profile activates Liquid Glass. Drag the sliders to preview blur radius, opacity, reflections and spring bounce. Release to save. A small island in the header previews the bounce. **Follow pointer** controls the reflected light independently of button movement.
+
+The five finishes set blur, opacity and reflections together. Pick **Crystal** for the balanced look, **Frost** for softer detail, **Smoky** for a dark tint, **Obsidian** for higher opacity, or **Transparent** for the clearest live background. The sliders stay editable. Finishes leave the power profile and motion controls alone.
+
+Under **Glass settings > Effects**, turn individual effects on or off.
+
+- **Adaptive contrast** softens bright pixels in the live background through a compositor color curve. The app never reads the background pixels.
+- **Curved edge** exposes a clearer band of the desktop. Moving the pointer shifts the inner edge of the blur. This approximates depth without optical distortion.
+- With **Magnetic controls** enabled, buttons move slightly toward the pointer. The clickable area stays fixed. Reduce motion pauses this movement and the moving reflections.
+
+| Profile | When open | When collapsed |
+| --- | --- | --- |
+| Lite | Software tint and static reflections | No Direct3D device |
+| Adaptive | Live blur on expanded pages, previews and the detached music player | Releases the blur. A fully hidden island releases its GPU device after three quiet seconds if the music window is closed. |
+| Premium | Live blur with pointer lighting | Keeps live blur on visible compact islands |
+
+By default, Liquid Glass uses Adaptive, or Lite if Lightweight or Ultra-light is enabled. Choosing a profile explicitly overrides that rendering preference for Liquid Glass only. The module selection stays the same. With power saving enabled, unplugging switches Premium to Adaptive. Windows energy saver or a battery at 20% or below while unplugged pauses live blur. The selected profile returns automatically when power conditions allow.
+
+Windows provides the backdrop without taking screenshots. If filtering is unavailable, the panel uses a darker tint for legibility. **Reduce motion** pauses the spring preview and moving reflections.
 
 ### Music and devices
 
-- **Music** picks colors from the current cover. Drag the wave to seek when the player supports it. The times show elapsed and remaining playback. Click the speaker to mute the default Windows output, or drag the slider for system volume.
+- **Music** picks colors from the cover. Swipe left on the cover for the next track or right for the previous track. Drag the wave to seek when the player supports it. The compact notch shows progress along its lower edge. Click the speaker to mute Windows output, or drag the slider for system volume.
+- Click the star in either player to save a title and artist on this PC. Open **… > Recent > Favorites** to review or unstar them. The last 12 tracks stay in memory for this session. Only favorites are written to `%APPDATA%\DynamicNotch\saved-tracks.json` (up to 100). This list is separate from your streaming account.
 - Open **Music > … > Music window** to detach the player. Drag the top handle to move it. The music note brings the main player forward. The **…** menu also contains session switching, history, sleep, Ask AI, Copy track, Output and Mixer.
-- The wave responds to the playback app’s peak level when Windows exposes a unique matching output session. Otherwise it animates with elapsed time. No microphone or recording is used. Lightweight mode, reduced motion and disabling the visualizer keep the wave still as the playhead advances.
+- **… > Waveform > Enable spectrum** lets the seek bar respond to bass, midrange and treble. This optional mode uses [Windows process loopback](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) for a single matched player process and its children, which can include other tabs. Samples are processed locally in memory while playing in a visible player. The analyzer never opens the microphone, saves samples or sends audio. If unavailable, the player uses the app's peak level or elapsed time. Lightweight mode, reduced motion and disabling the visualizer keep the wave still.
 - The player keeps the cover colors when you [change the glass](#changing-the-glass).
 - **Output** lists active playback devices. **Mixer** controls volume and mute for individual Windows audio sessions. Choose **Refresh** after starting another player. **EQ** has Flat, Warm, Voice and Bright presets on devices with both bass and treble controls. Drivers without these controls can use the Windows sound settings link.
-- **Lyrics** reads local synchronized lyrics first. Put a UTF-8 file such as `track-My Song.lrc` in the lyrics folder. Each line starts with a timestamp, for example `[00:12.50]First line`. Reopen Lyrics after editing. If the local file has no timed lyrics, **Search LRCLIB** sends the track title and artist to [LRCLIB](https://lrclib.net/docs) and checks for a synchronized match. A search only runs when you click it.
+- **Lyrics** follows the current track. Put a UTF-8 file such as `track-My Artist - My Song.lrc` or `track-My Song.lrc` in the lyrics folder. Artist-specific files take priority. Each line starts with a timestamp such as `[00:12.50]First line`. Click **Reload** after editing. Click a timed line to seek in supported players. Use **−** and **+** to delay or advance cues by 0.25 seconds and click the number to reset. These adjustments last until you close or reload the lyrics or change tracks. To keep an adjustment, add an LRC tag such as `[offset:+250]`.
+- If no timed local lyrics are found, **Search LRCLIB** sends the track title and artist to [LRCLIB](https://lrclib.net/docs) to look for a synchronized match. This only runs when clicked.
 - **Controls > Devices** shows storage, battery capacity and connectivity. Wi-Fi and Bluetooth can switch radios when Windows allows it. **Battery report** generates a local Windows report. **Temperature** looks for an existing LibreHardwareMonitor or OpenHardwareMonitor sensor provider. An ACPI thermal zone is shown separately when available. The app installs no monitoring driver.
 - **Record > Start / stop** sends the Game Bar shortcut for the active app. Use the [Windows recording indicator](https://support.microsoft.com/en-us/accessibility/windows/use-a-screen-reader-to-record-your-screen-with-xbox-game-bar) to confirm capture. Recording depends on Game Bar and the target app. Sleep and shutdown timers require confirmation and can be canceled on the same page.
 
@@ -168,10 +197,10 @@ Open the gear to adjust the notch.
 | Motion | Lightweight mode, reduced motion, animation speed and opening the active task |
 | Home | Drag widgets to change their priority. The first four available widgets appear alongside music or the clock. Reset restores the default order. |
 | Modules | Turn individual features on or off. Settings stays available here. |
-| More | Performance, Appearance, Navigation, Shortcuts, Backup & reset, Diagnostics, Updates and Welcome |
+| More | Smart Desktop, Performance, Appearance, Navigation, Shortcuts, Backup & reset, Diagnostics, Updates and Welcome |
 | Display | Preview width, scale and horizontal position. Choose Primary, Follow focus or click Display to cycle through screens. Each display number remembers its own offset. |
 
-Lightweight mode skips blur, shadows, glow, animated music bars and GPU sampling. It slows CPU and memory updates to once every two seconds and leaves your style choices intact. Reduce motion makes page changes instant. Both settings are optional.
+Lightweight mode skips shadows, glow, animated music bars and GPU sampling. Live blur stays off unless you explicitly choose Adaptive or Premium for Liquid Glass. It slows CPU and memory updates to once every two seconds and leaves your style choices intact. Reduce motion makes page changes instant. Both settings are optional.
 
 In Notifications, **×** moves an item to **History**. Use **+** to restore it. Clear removes the items in the current view. Dismissed entries share the existing in-memory history limit and expire when the process closes.
 
@@ -267,7 +296,7 @@ It stays quiet while you're looking at the terminal Claude runs in, and peeks wh
 
 ## Performance
 
-Standard mode uses Direct2D and Windows Composition. Lightweight and Ultra-light render through a small software surface that shrinks on collapse. They skip creating a Direct3D device on startup. The frame scheduler sleeps between updates. CPU and memory usage depend on the display, driver, enabled modules and foreground activity.
+Standard mode uses Direct2D and Windows Composition. Lite uses a small software surface that shrinks on collapse. Adaptive starts with software when the idle style is Hidden and allocates GPU resources on demand. The frame scheduler sleeps between updates. CPU and memory usage depend on the display, driver, enabled modules and foreground activity.
 
 To measure a local release build with Python and `psutil`, quit the running notch and run the following commands. The script uses a temporary profile with weather, clipboard and notifications off. It reports process memory, handles and thread counts during repeated navigation, then measures CPU with Settings pinned and with the panel collapsed.
 
@@ -355,8 +384,8 @@ Give it a switch in `[modules]` in [`src/config.rs`](src/config.rs) so it can be
 Add a section for the new version to [CHANGELOG.md](CHANGELOG.md), bump `version` in `Cargo.toml`, then push the tag to your release remote. These commands assume that remote is named `personal`.
 
 ```powershell
-git tag v0.3.0
-git push personal v0.3.0
+git tag v0.7.0
+git push personal v0.7.0
 ```
 
 The [release workflow](.github/workflows/release.yml) builds x64 and ARM64 installers and portable zips, writes checksums and publishes the release with the changelog section as notes.

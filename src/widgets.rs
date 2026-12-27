@@ -38,6 +38,7 @@ pub struct Widget {
     scale: f32,
     surface: Option<Box<Surface>>,
     input: Input,
+    light: crate::gfx::GlassLight,
 }
 impl Drop for Widget {
     fn drop(&mut self) {
@@ -142,6 +143,7 @@ impl Widget {
                     scale: scale.clamp(1., 2.),
                     surface: None,
                     input: Input::default(),
+                    light: Default::default(),
                 });
             }
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
@@ -170,6 +172,7 @@ impl Widget {
                 scale,
                 surface: None,
                 input: Input::default(),
+                light: Default::default(),
             };
             let display_font = if font.is_invalid() { GetStockObject(DEFAULT_GUI_FONT).0 } else { font.0 };
             let child = |class: PCWSTR, text: &str, id: usize, x: i32, y: i32, width: i32, height: i32| {
@@ -244,8 +247,9 @@ impl Widget {
                     self.input.mouse = Some(pos);
                 }
                 WM_LBUTTONUP => {
-                    let _ = ReleaseCapture();
+                    // ReleaseCapture can synchronously dispatch WM_CAPTURECHANGED.
                     self.input.click = self.input.down.take().map(|d| (d, pos));
+                    let _ = ReleaseCapture();
                     self.input.mouse = Some(pos);
                 }
                 WM_CAPTURECHANGED => self.input.down = None,
@@ -264,7 +268,7 @@ impl Widget {
         blur: bool,
         ap: &crate::config::Appearance,
         draw: impl FnOnce(&mut Painter, &Input, Rect),
-    ) -> windows::core::Result<()> {
+    ) -> windows::core::Result<bool> {
         let software = gfx.gpu.is_none();
         let scale = self.scale;
         let (w, h) = ((WIDTH * scale).round() as i32, (HEIGHT * scale).round() as i32);
@@ -272,7 +276,7 @@ impl Widget {
             self.invalidate();
             crate::window::renderer_style(self.hwnd, software);
             let host = Host::new(self.hwnd, gfx, w, h)?;
-            let res = Res::new(gfx, host.resource_target(gfx)?)?;
+            let res = Res::new(host.resource_target(gfx)?)?;
             self.surface = Some(Box::new(Surface { host, res, software }));
         }
         let surface = self.surface.as_mut().unwrap();
@@ -280,20 +284,32 @@ impl Widget {
         let blur = blur && !software;
         let liquid = ap.material() == crate::config::Material::Liquid;
         let opacity = ap.expanded_opacity;
-        surface.host.set_backdrop(
+        let r = Rect::new(0., 0., WIDTH, HEIGHT);
+        let (light, moving) = self.light.sample(
+            std::time::Instant::now(),
+            r,
+            self.input.mouse,
+            liquid && blur && ap.pointer_light && !ap.reduced_motion && ap.reflections > 0.,
+        );
+        let glint = if ap.pointer_light { light } else { Default::default() };
+        let ready = surface.host.set_backdrop(
             Rect::new(0., 0., w as f32, h as f32),
             radius * scale,
             if blur { 1. } else { 0. },
             true,
-            liquid,
+            crate::host::Backdrop::for_surface(ap),
+            glint.edge(r, ap.reflections),
         );
+        let blur = blur && ready;
         let (dc, off) = surface.host.begin_draw()?;
         let mut p = Painter::new(dc, gfx, &mut surface.res, scale, off.x as f32, off.y as f32);
-        let r = Rect::new(0., 0., WIDTH, HEIGHT);
         p.clear();
+        if blur {
+            p.magnet = light;
+        }
         if liquid {
-            p.fill_rounded(r, radius, crate::gfx::liquid_surface(skin.tint, opacity, blur));
-            p.liquid_rim(r, radius, true, skin.tint, if blur && !ap.reduced_motion { self.input.mouse } else { None });
+            p.fill_rounded(r, radius, crate::gfx::liquid_surface(skin.tint, opacity, if blur { 1. } else { 0. }));
+            p.liquid_rim(r, radius, true, skin.tint, ap.reflections, glint);
         } else {
             p.fill_rounded(r, radius, skin.surface(blur, opacity));
             skin.rim(&p, r, radius, true, 1.);
@@ -301,7 +317,8 @@ impl Widget {
         draw(&mut p, &self.input, r);
         self.input.click = None;
         surface.res.end_frame();
-        surface.host.end_draw()
+        surface.host.end_draw()?;
+        Ok(moving)
     }
     pub fn update(&mut self, value: String, visible: bool) {
         unsafe {

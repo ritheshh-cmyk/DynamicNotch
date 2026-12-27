@@ -5,6 +5,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0]
+
+- Added Smart Desktop under Settings > More with temporary snooze, configurable daily quiet hours and an optional quiet rule during microphone or camera use.
+- Added per-app preview privacy using foreground window events. Private apps hide activity previews and detached windows without changing manual Presentation mode.
+- Tightened process matching for the optional music spectrum.
+
+## [0.6.0]
+
+- Lyrics follow playback speed and track changes, wake at the next cue and support click-to-seek, timing adjustments and artist-specific LRC files.
+- Swipe the cover to skip tracks, star favorites locally, browse recent tracks and see progress in the compact notch.
+- Added an optional three-band waveform for supported Windows players, a direct EQ shortcut and a fix for detached player input. Lightweight modes skip frequency analysis.
+
+## [0.5.0]
+
+- Added five adjustable Liquid Glass finishes and individual switches for adaptive contrast, curved edges and magnetic controls.
+- Kept the backdrop active when notifications open into a page. The tab row stays in place as the new content appears.
+- Fixed clipped windows after Adaptive switches back from the small hidden surface to live glass.
+- Delayed font initialization until the first text draw and reduced the parked surface to the activation strip plus its configured offset.
+
+## [0.4.0]
+
+- Added Lite, Adaptive and Premium glass profiles, live appearance controls and a spring preview under Settings > Style.
+- Adaptive releases blur at rest and can return to software rendering when fully hidden. Power saving reduces live effects without changing the saved profile.
+- Fixed the moving double edge and clipped controls when opening, closing or rapidly reversing the island. The rim, tint and backdrop now follow the same visible bounds.
+
 - Added a Surface selector to Style and the tray menu. Solid, Frosted and Liquid Glass work across the main island and the detached player. Liquid Glass adds a clearer live desktop rim, pointer highlights and a lightweight fallback.
 - Redesigned the compact, expanded and detached music player with cover-derived colors, live desktop blur on supported systems, smooth transitions and a draggable waveform.
 - Added system volume and mute to the player. The waveform uses the active application's peak meter when available. Lightweight mode keeps a static wave and updates playback time once a second.

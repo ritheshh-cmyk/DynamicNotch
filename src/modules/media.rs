@@ -84,6 +84,7 @@ struct Snapshot {
     playing: bool,
     /// Position at `stamp`, seconds.
     position: f64,
+    rate: f64,
     duration: f64,
     can_seek: bool,
     can_next: bool,
@@ -110,16 +111,20 @@ enum Cmd {
 }
 
 mod audio;
+mod library;
 mod lyrics;
 mod player;
+mod spectrum;
 pub use player::Skin;
 
 pub struct Media {
     motion: player::Motion,
     sound: player::Sound,
     tools: bool,
+    wave_options: bool,
     scrub_window: usize,
     widget: bool,
+    compact: bool,
     low: bool,
     player_open: bool,
     snap: Snapshot,
@@ -130,7 +135,7 @@ pub struct Media {
     visible_page: bool,
     progress_ms: u64,
     sleep: Option<Instant>,
-    recent: Vec<String>,
+    library: library::Library,
     history: bool,
     audio: Option<audio::Panel>,
     lyrics: Option<lyrics::Lyrics>,
@@ -149,7 +154,9 @@ impl Media {
             motion: Default::default(),
             sound: Default::default(),
             tools: false,
+            wave_options: false,
             widget: false,
+            compact: false,
             low: false,
             player_open: false,
             scrub_window: 0,
@@ -161,7 +168,7 @@ impl Media {
             visible_page: false,
             progress_ms: 500,
             sleep: None,
-            recent: Vec::new(),
+            library: Default::default(),
             history: false,
             audio: None,
             lyrics: None,
@@ -190,12 +197,17 @@ impl Media {
     fn position(&self) -> f64 {
         let mut p = self.snap.position;
         if self.snap.playing {
-            p += self.stamp.elapsed().as_secs_f64();
+            p += self.stamp.elapsed().as_secs_f64() * self.snap.rate;
         }
         if self.snap.duration > 0.0 {
             p = p.min(self.snap.duration);
         }
         p.max(0.0)
+    }
+
+    fn live_player(&self) -> bool {
+        self.widget
+            || (self.player_open && !self.tools && !self.history && self.audio.is_none() && self.lyrics.is_none())
     }
 
     fn visible(&self) -> bool {
@@ -217,10 +229,14 @@ impl Module for Media {
     fn player_skin(&self, now: Instant, reduced: bool) -> Option<Skin> {
         self.snap.active.then(|| self.motion.skin(now, reduced))
     }
-    fn music_window(&mut self, visible: bool, low: bool) {
+    fn music_window(&mut self, visible: bool, low: bool, compact: bool) {
+        self.compact = compact;
         self.widget = visible;
+        if self.low != low {
+            self.sound = Default::default();
+        }
         self.low = low;
-        if !visible && !self.player_open {
+        if !self.live_player() {
             self.sound = Default::default();
         }
     }
@@ -273,7 +289,8 @@ impl Module for Media {
         self.motion = Default::default();
         self.sleep = None;
         self.history = false;
-        self.recent.clear();
+        self.library = Default::default();
+        self.compact = false;
         self.audio = None;
         self.lyrics = None;
         self.send(Cmd::Quit);
@@ -307,7 +324,7 @@ impl Module for Media {
             }
         }
         if s.playing != self.snap.playing {
-            self.sound.refresh = None;
+            self.sound = Default::default();
         }
         if self.snap.playing && !s.playing {
             self.paused_at = Some(Instant::now());
@@ -353,13 +370,15 @@ impl Module for Media {
             || self.snap.playing != s.playing
             || self.snap.art.as_ref().map(|a| a.id) != s.art.as_ref().map(|a| a.id);
         if track_changed {
-            self.lyrics = None;
-        }
-        if track_changed && !s.title.is_empty() {
-            let track = format!("{} · {}", s.title, s.artist);
-            self.recent.retain(|v| v != &track);
-            self.recent.insert(0, track);
-            self.recent.truncate(12);
+            if self.lyrics.is_some() {
+                self.lyrics = Some(if self.player_open {
+                    lyrics::Lyrics::load(&s, cx.bus.clone())
+                } else {
+                    // Defer file access while hidden. Invalidate the old request now.
+                    lyrics::Lyrics::default()
+                });
+            }
+            self.library.remember(&s);
         }
         self.snap = s;
         self.stamp = Instant::now();
@@ -369,6 +388,9 @@ impl Module for Media {
         match ev {
             SystemEvent::Page(page) => {
                 self.player_open = *page == Some(ID);
+                if self.player_open && self.lyrics.as_ref().is_some_and(|l| l.request == 0) {
+                    self.lyrics = Some(lyrics::Lyrics::load(&self.snap, cx.bus.clone()));
+                }
                 if !self.player_open && !self.widget {
                     self.sound = Default::default();
                 }
@@ -391,6 +413,7 @@ impl Module for Media {
                 }
             }
             SystemEvent::ConfigReloaded => {
+                self.sound = Default::default();
                 self.linger = Duration::from_secs(cx.cfg.media.linger_after_pause_secs as u64)
             }
             SystemEvent::Command { verb, .. } => match verb.as_str() {
@@ -405,16 +428,29 @@ impl Module for Media {
     }
 
     fn next_tick(&self) -> Option<Instant> {
-        let live = self.widget
-            || (self.player_open && !self.tools && !self.history && self.audio.is_none() && self.lyrics.is_none());
-        let ms = if self.low {
+        let live = self.live_player();
+        let ms = if self.compact && !live {
+            if self.low {
+                2000
+            } else {
+                1000
+            }
+        } else if self.low {
             1000
         } else if live {
             42
         } else {
             self.progress_ms
         };
-        let progress = ((self.visible_page || self.widget) && self.snap.active && self.snap.playing)
+        let lyrics = self
+            .lyrics
+            .as_ref()
+            .filter(|_| self.player_open && self.audio.is_none() && self.snap.playing && self.snap.active)
+            .and_then(|l| l.deadline(self.position(), self.snap.duration, self.snap.rate));
+        let show_progress = live
+            || (self.visible_page && !self.player_open)
+            || (self.compact && self.snap.duration > 0. && self.position() < self.snap.duration);
+        let progress = (show_progress && self.snap.active && self.snap.playing)
             .then(|| Instant::now() + Duration::from_millis(ms));
         // when the paused linger expires the activity disappears
         self.paused_at
@@ -422,7 +458,17 @@ impl Module for Media {
             .filter(|t| *t > Instant::now())
             .into_iter()
             .chain(progress)
+            .chain(lyrics)
             .chain(self.sleep)
+            .chain(self.sleep.filter(|_| self.player_open && !live).map(|end| {
+                let remaining = end.saturating_duration_since(Instant::now()).as_secs();
+                end - Duration::from_secs(remaining / 60 * 60)
+            }))
+            .chain(
+                self.copied_at
+                    .map(|at| at + Duration::from_millis(1500))
+                    .filter(|&t| self.player_open && self.tools && t > Instant::now()),
+            )
             .min()
     }
 
@@ -445,7 +491,11 @@ impl Module for Media {
         Some(Activity {
             priority: if self.playing() { 50 } else { 10 },
             left,
-            right: Slot::Bars { title: self.snap.title.clone(), playing: self.playing() },
+            right: Slot::Bars {
+                title: self.snap.title.clone(),
+                playing: self.playing(),
+                progress: (self.snap.duration > 0.).then(|| (self.position() / self.snap.duration) as f32),
+            },
             wing: 1.05,
             page: Some(ID),
         })
@@ -571,6 +621,34 @@ impl Module for Media {
             self.player(ui, Rect::new(r.x + 5., r.y + 4., r.w - 10., r.h - 9.), false);
             return;
         }
+        if self.tools && self.wave_options {
+            ui.caption("WAVEFORM", Rect::new(r.x, r.y, r.w, 23.));
+            let text = "Spectrum uses bass, mid and high frequencies from the matched player and its child processes, including other tabs. Audio stays in memory only while the player is visible and playing.";
+            ui.p.text(text, Rect::new(r.x, r.y + 26., r.w, 79.), &TextStyle::new(13., palette::TEXT).wrap());
+            let tip = if self.low {
+                "Static wave in power-saving, reduced motion and lightweight modes."
+            } else {
+                "If Windows cannot isolate the player, the wave uses volume or playback time."
+            };
+            ui.p.text(tip, Rect::new(r.x, r.y + 108., r.w, 47.), &TextStyle::new(12., palette::TEXT_DIM).wrap());
+            let w = (r.w - 10.) / 2.;
+            let style = ButtonStyle::filled(Color::white(0.10));
+            if ui.pill_button(Rect::new(r.x, r.bottom() - 37., w, 36.), "Back", Some(Icon::Prev), style) {
+                self.wave_options = false;
+            }
+            let on = ui.cfg.media.spectrum;
+            if ui.pill_button(
+                Rect::new(r.right() - w, r.bottom() - 37., w, 36.),
+                if on { "Disable spectrum" } else { "Enable spectrum" },
+                None,
+                ButtonStyle::filled(ui.accent.with_a(0.24)).fg(palette::TEXT),
+            ) {
+                ui.fx.save_config.push(("media".into(), "spectrum".into(), (!on).to_string()));
+                self.wave_options = false;
+                self.tools = false;
+            }
+            return;
+        }
         let r = Rect::new(r.x, r.y, r.w, r.h - 34.0);
         let sleep = self.sleep.map_or_else(
             || "Sleep 30m".to_string(),
@@ -599,6 +677,7 @@ impl Module for Media {
                     }
                     1 => {
                         self.history = !self.history;
+                        self.library.open(false);
                         self.tools = false;
                         self.lyrics = None;
                     }
@@ -606,7 +685,7 @@ impl Module for Media {
                         self.history = false;
                         self.tools = false;
                         if self.lyrics.take().is_none() {
-                            self.lyrics = Some(lyrics::Lyrics::load(self.snap.title.clone(), ui.bus.clone()));
+                            self.lyrics = Some(lyrics::Lyrics::load(&self.snap, ui.bus.clone()));
                         }
                     }
                     _ => self.audio = Some(audio::Panel::open(i - 3)),
@@ -616,21 +695,13 @@ impl Module for Media {
         }
         let now_playing = self.position();
         if let Some(lyrics) = &mut self.lyrics {
-            lyrics.draw(ui, r, now_playing, &self.snap);
+            if let Some(at) = lyrics.draw(ui, r, now_playing, &self.snap) {
+                self.seek_to(at);
+            }
             return;
         }
         if self.history {
-            ui.caption("RECENTLY PLAYED  ·  THIS SESSION", Rect::new(r.x, r.y, r.w, 20.0));
-            if self.recent.is_empty() {
-                ui.empty_state(r, Icon::Music, "Play a track to start your history");
-            }
-            for (i, t) in self.recent.iter().take(5).enumerate() {
-                ui.p.text(
-                    t,
-                    Rect::new(r.x, r.y + 24.0 + 29.0 * i as f32, r.w, 27.0),
-                    &TextStyle::new(13.0, palette::TEXT),
-                );
-            }
+            self.library.draw(ui, r);
             return;
         }
         let header_h = 22.0;
@@ -707,7 +778,7 @@ impl Module for Media {
 
         let style = ButtonStyle::filled(Color::white(0.10));
         let w = (r.w - 10.) / 2.;
-        let cell = |i: usize| Rect::new(r.x + (w + 10.) * (i % 2) as f32, body_y + 12. + (i / 2) as f32 * 47., w, 38.);
+        let cell = |i: usize| Rect::new(r.x + (w + 10.) * (i % 2) as f32, body_y + 4. + (i / 2) as f32 * 46., w, 38.);
         if ui.pill_button(cell(0), "Back to player", Some(Icon::Prev), style) {
             self.tools = false;
         }
@@ -720,6 +791,12 @@ impl Module for Media {
                 "ask".into(),
                 vec![format!("Tell me about the song {} by {}", self.snap.title, self.snap.artist)],
             ));
+        }
+        if ui.pill_button(cell(4), "Equalizer", Some(Icon::Volume), style) {
+            self.audio = Some(audio::Panel::open(2));
+        }
+        if ui.pill_button(cell(5), "Waveform", None, style) {
+            self.wave_options = true;
         }
         let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
         if ui.pill_button(cell(3), if copied { "Copied" } else { "Copy track" }, Some(Icon::Copy), style) {
@@ -873,7 +950,9 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                 }
                 Cmd::Seek(secs) => {
                     if let Some(s) = s {
-                        let ticks = (secs * 10_000_000.0) as i64;
+                        let start =
+                            s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
+                        let ticks = start.saturating_add((secs * 10_000_000.0).round() as i64);
                         let _ = s.TryChangePlaybackPositionAsync(ticks).and_then(|o| o.join());
                     }
                     refresh = true;
@@ -951,7 +1030,7 @@ where
 }
 
 fn read_snapshot(s: &Session, last_key: &mut String, last_art: &mut Option<ImageData>) -> Snapshot {
-    let mut snap = Snapshot { active: true, ..Default::default() };
+    let mut snap = Snapshot { active: true, rate: 1., ..Default::default() };
     snap.aumid = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
     snap.app = friendly_app(&snap.aumid);
     if let Ok(props) = s.TryGetMediaPropertiesAsync().and_then(|o| o.join()) {
@@ -972,6 +1051,8 @@ fn read_snapshot(s: &Session, last_key: &mut String, last_art: &mut Option<Image
     }
     if let Ok(info) = s.GetPlaybackInfo() {
         snap.playing = info.PlaybackStatus().map(|st| st == Status::Playing).unwrap_or(false);
+        snap.rate =
+            info.PlaybackRate().and_then(|v| v.Value()).ok().filter(|r| (0.01..=100.).contains(r)).unwrap_or(1.);
         snap.shuffle = info.IsShuffleActive().and_then(|r| r.Value()).unwrap_or(false);
         snap.repeat =
             info.AutoRepeatMode().and_then(|r| r.Value()).map(RepeatMode::from_win).unwrap_or(RepeatMode::Off);
@@ -996,7 +1077,7 @@ fn read_snapshot(s: &Session, last_key: &mut String, last_art: &mut Option<Image
                 let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
                 let dt = (now - updated.UniversalTime) as f64 / 1e7;
                 if (0.0..3600.0).contains(&dt) {
-                    p += dt;
+                    p += dt * snap.rate;
                 }
             }
         }
@@ -1101,16 +1182,36 @@ mod tests {
     }
 
     #[test]
+    fn compact_only_wakes_with_a_playing_timeline() {
+        let mut m = Media::new();
+        m.snap.active = true;
+        m.snap.playing = true;
+        m.music_window(false, true, true);
+        assert!(m.next_tick().is_none());
+        m.snap.duration = 240.;
+        m.snap.rate = 1.5;
+        m.stamp = Instant::now() - Duration::from_secs(2);
+        assert!((m.position() - 3.).abs() < 0.1);
+        assert!(m.next_tick().is_some());
+        m.music_window(false, true, false);
+        assert!(m.next_tick().is_none());
+        m.player_open = true;
+        m.visible_page = true;
+        m.lyrics = Some(Default::default());
+        assert!(m.next_tick().is_none());
+    }
+
+    #[test]
     fn player_only_ticks_while_visible_and_playing() {
         let mut m = Media::new();
         m.snap.active = true;
         m.snap.playing = true;
         assert!(m.next_tick().is_none());
-        m.music_window(true, false);
+        m.music_window(true, false, false);
         let before = Instant::now();
         assert!(m.next_tick().unwrap() >= before + Duration::from_millis(42));
         assert!(m.next_tick().unwrap() <= Instant::now() + Duration::from_millis(42));
-        m.music_window(true, true);
+        m.music_window(true, true, false);
         let before = Instant::now();
         assert!(m.next_tick().unwrap() >= before + Duration::from_secs(1));
         m.snap.playing = false;

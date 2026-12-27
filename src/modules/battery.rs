@@ -34,6 +34,11 @@ pub fn saving() -> bool {
     let s = read();
     s.saver || (s.has_battery && !s.plugged && s.percent <= 20)
 }
+
+pub fn on_battery() -> bool {
+    let s = read();
+    s.has_battery && !s.plugged
+}
 pub struct Battery {
     state: State,
     warned_low: bool,

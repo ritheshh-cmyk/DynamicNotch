@@ -46,13 +46,68 @@ mod layered;
 use crate::util::{Color, Rect};
 use layered::Layered;
 
+/// Only changes to the filter kernel require rebuilding the effect graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Backdrop {
+    Frosted,
+    Liquid { radius: u8, contrast: bool, lens: bool },
+}
+
+impl Backdrop {
+    pub fn for_surface(ap: &crate::config::Appearance) -> Self {
+        if ap.material() == crate::config::Material::Liquid {
+            Self::Liquid {
+                radius: ap.glass_blur.round().clamp(1., 16.) as u8,
+                contrast: ap.auto_contrast,
+                lens: ap.lens,
+            }
+        } else {
+            Self::Frosted
+        }
+    }
+}
+
+/// Vary the width of the clear band in the direction of the light. The
+/// inner blur never leaves its outer mask, even in the last few frames.
+#[derive(Clone, Copy, Default)]
+pub struct Edge {
+    pub strength: f32,
+    pub tilt: (f32, f32),
+}
+impl Edge {
+    fn inner(self, outer: Rect, r: f32) -> (Rect, f32) {
+        let inset = (r * 0.28 * self.strength.clamp(0., 1.)).min(14.);
+        let (x, y) = self.tilt;
+        let inner =
+            outer.inset(inset).translate(-x.clamp(-0.5, 0.5) * inset * 0.85, -y.clamp(-0.5, 0.5) * inset * 0.85);
+        (inner, r - inset)
+    }
+}
+
+#[test]
+fn moving_rim_stays_inside_the_visible_glass() {
+    for h in [1., 5., 32., 405.] {
+        let outer = Rect::new(10., 0., 300., h);
+        let r = (h * 0.5).min(34.);
+        for tilt in [(-0.5, -0.5), (0., 0.), (0.5, 0.5)] {
+            let (inner, radius) = Edge { strength: 1., tilt }.inner(outer, r);
+            assert!(radius >= 0. && radius <= inner.h * 0.5);
+            assert!(inner.x >= outer.x && inner.y >= outer.y);
+            assert!(inner.right() <= outer.right() && inner.bottom() <= outer.bottom());
+            assert_eq!(Edge { strength: 0., tilt }.inner(outer, r), (outer, r));
+        }
+    }
+}
+
 pub struct Composition {
     pub compositor: Compositor,
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     backdrop: SpriteVisual,
     backdrop_geom: CompositionRoundedRectangleGeometry,
-    backdrop_mode: Option<bool>,
+    backdrop_mode: Option<Backdrop>,
+    backdrop_ready: bool,
+    contrast: bool,
     rim: Option<glass::Rim>,
     _content: SpriteVisual,
     sbrush: CompositionSurfaceBrush,
@@ -125,6 +180,8 @@ impl Composition {
                 backdrop,
                 backdrop_geom,
                 backdrop_mode: None,
+                backdrop_ready: false,
+                contrast: false,
                 rim: None,
                 _content: content,
                 sbrush,
@@ -221,24 +278,38 @@ impl Composition {
     /// Position the blur behind the notch body (pixel coordinates).
     /// When attached (`!floating`), the rounded rect extends above the window so
     /// only the bottom corners are round; when floating, all four corners are round.
-    pub fn set_backdrop(&mut self, body: Rect, radius: f32, opacity: f32, floating: bool, liquid: bool) {
+    pub fn set_backdrop(
+        &mut self,
+        body: Rect,
+        radius: f32,
+        opacity: f32,
+        floating: bool,
+        filter: Backdrop,
+        edge: Edge,
+    ) -> bool {
         let visible = opacity > 0.002 && body.w > 0. && body.h > 0.;
-        let mode = visible.then_some(liquid);
+        let mode = visible.then_some(filter);
         if mode != self.backdrop_mode {
+            self.backdrop_ready = false;
+            self.contrast = false;
             if let Some(rim) = self.rim.take() {
                 let _ = self._root.Children().and_then(|children| children.Remove(&rim.visual));
             }
             let _ = self.backdrop.SetBrush(None::<&CompositionBrush>);
             if visible {
                 if let Ok(source) = self.compositor.CreateHostBackdropBrush() {
-                    let sigma = if liquid { 4.2 } else { 9. };
-                    if glass::brush(&self.compositor, &source, glass::FilterKind::Blur(sigma))
-                        .and_then(|b| self.backdrop.SetBrush(&b))
-                        .is_err()
-                    {
-                        let _ = self.backdrop.SetBrush(&source);
-                    }
-                    if liquid {
+                    let (sigma, contrast, lens) = match filter {
+                        Backdrop::Liquid { radius, contrast, lens } => (radius as f32, contrast, lens),
+                        Backdrop::Frosted => (9., false, false),
+                    };
+                    let set_filter = |second| {
+                        glass::brush(&self.compositor, &source, glass::FilterKind::Blur(sigma), second)
+                            .and_then(|b| self.backdrop.SetBrush(&b))
+                            .is_ok()
+                    };
+                    self.contrast = contrast && set_filter(Some(glass::FilterKind::Compress));
+                    self.backdrop_ready = self.contrast || set_filter(None);
+                    if self.backdrop_ready && lens {
                         let result = glass::Rim::new(&self.compositor, &source).and_then(|rim| {
                             self._root.Children()?.InsertBelow(&rim.visual, &self.backdrop)?;
                             Ok(rim)
@@ -250,27 +321,36 @@ impl Composition {
                     }
                 }
             }
-            let _ = self.backdrop.SetIsVisible(visible);
+            let _ = self.backdrop.SetIsVisible(self.backdrop_ready);
             self.backdrop_mode = mode;
+            if crate::window::isolated() {
+                crate::log!(
+                    "backdrop: {:?}, live={}, contrast={}, lens={}",
+                    mode,
+                    self.backdrop_ready,
+                    self.contrast,
+                    self.rim.is_some()
+                );
+            }
         }
-        if !visible {
-            return;
+        if !self.backdrop_ready {
+            return false;
         }
         let r = radius.max(0.).min(body.w * 0.5).min(body.h * 0.5);
         let outer = if floating { body } else { Rect::new(body.x, body.y - r, body.w, body.h + r) };
         if let Some(rim) = self.rim.as_mut() {
-            if let Err(e) = rim.update(outer, r, opacity) {
+            if let Err(e) = rim.update(outer, r, opacity * (edge.strength * 2.).min(1.)) {
                 crate::log!("glass: rim layout unavailable: {e}");
                 let _ = self._root.Children().and_then(|v| v.Remove(&rim.visual));
                 self.rim = None;
             }
         }
-        let inset = if self.rim.is_some() { (r * 0.2).min(12.) } else { 0. };
-        let inner = outer.inset(inset);
+        let (inner, inner_radius) = if self.rim.is_some() { edge.inner(outer, r) } else { (outer, r) };
         let _ = self.backdrop_geom.SetOffset(v2(inner.x, inner.y));
         let _ = self.backdrop_geom.SetSize(v2(inner.w, inner.h));
-        let _ = self.backdrop_geom.SetCornerRadius(v2(r - inset, r - inset));
+        let _ = self.backdrop_geom.SetCornerRadius(v2(inner_radius, inner_radius));
         let _ = self.backdrop.SetOpacity(opacity);
+        true
     }
 }
 
@@ -431,6 +511,12 @@ impl Host {
             Ok(Self::Cpu(Layered::new(hwnd, &gfx.d2d_factory, w, h)?))
         }
     }
+    pub fn glass_effects(&self) -> (bool, bool) {
+        match self {
+            Self::Gpu(c) => (c.contrast, c.rim.is_some()),
+            Self::Cpu(_) => (false, false),
+        }
+    }
     pub fn resource_target(&self, gfx: &Gfx) -> Result<ID2D1RenderTarget> {
         if let Self::Cpu(h) = self {
             return h.target.cast();
@@ -483,9 +569,19 @@ impl Host {
             Ok(())
         }
     }
-    pub fn set_backdrop(&mut self, body: Rect, radius: f32, opacity: f32, floating: bool, liquid: bool) {
+    pub fn set_backdrop(
+        &mut self,
+        body: Rect,
+        radius: f32,
+        opacity: f32,
+        floating: bool,
+        filter: Backdrop,
+        edge: Edge,
+    ) -> bool {
         if let Self::Gpu(h) = self {
-            h.set_backdrop(body, radius, opacity, floating, liquid)
+            h.set_backdrop(body, radius, opacity, floating, filter, edge)
+        } else {
+            false
         }
     }
 }

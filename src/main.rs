@@ -7,6 +7,7 @@ mod app;
 mod bus;
 mod claude;
 mod config;
+mod desktop;
 mod gfx;
 mod host;
 mod hotkeys;
@@ -84,7 +85,7 @@ fn main() {
 }
 
 fn run(cfg: config::Config, args: Vec<String>) -> windows::core::Result<()> {
-    let hwnd = window::create(cfg.general.lightweight)?;
+    let hwnd = window::create(cfg.start_in_software())?;
     let app = app::App::new(hwnd, cfg)?;
     window::APP.with(|a| *a.borrow_mut() = Some(app));
     window::with_app(|a| a.start(args.is_empty()));

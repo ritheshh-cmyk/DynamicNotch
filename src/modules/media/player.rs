@@ -54,6 +54,7 @@ pub(super) struct Motion {
     prior: Option<ImageData>,
     hover: [[Spring; 3]; 2],
     play: [Spring; 2],
+    drag: [Spring; 2],
     drawn: [Instant; 2],
 }
 impl Default for Motion {
@@ -64,6 +65,7 @@ impl Default for Motion {
             current: Skin::default(),
             prior: None,
             hover: [[Spring::unit(0., 0.26, 0.78); 3]; 2],
+            drag: [Spring::unit(0., 0.21, 0.78); 2],
             play: [Spring::unit(0., 0.29, 0.72); 2],
             drawn: [Instant::now(); 2],
         }
@@ -98,13 +100,24 @@ impl Motion {
 pub(super) struct Sound {
     volume: Option<IAudioEndpointVolume>,
     meter: Option<IAudioMeterInformation>,
+    spectrum: Option<spectrum::Spectrum>,
     pub(super) refresh: Option<Instant>,
     sampled: Option<Instant>,
     level: f32,
     muted: bool,
     peak: f32,
 }
-unsafe fn app_meter(device: &IMMDevice, app: &str) -> Option<IAudioMeterInformation> {
+fn spectrum_match(app: &str, exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    let Some(stem) = exe.strip_suffix(".exe") else {
+        return false;
+    };
+    !stem.is_empty()
+        && (app.eq_ignore_ascii_case(stem)
+            || matches!((app, stem), ("Microsoft Edge", "msedge") | ("Media Player", "zunemusic" | "mediaplayer")))
+}
+
+unsafe fn app_meter(device: &IMMDevice, app: &str) -> Option<(u32, IAudioMeterInformation)> {
     if app.is_empty() {
         return None;
     }
@@ -124,19 +137,24 @@ unsafe fn app_meter(device: &IMMDevice, app: &str) -> Option<IAudioMeterInformat
         if found.is_some() {
             return None;
         }
-        found = session.cast().ok();
+        found = Some((if spectrum_match(app, &name) { pid } else { 0 }, session.cast().ok()?));
     }
     found
 }
 impl Sound {
-    fn sample(&mut self, now: Instant, app: &str, reactive: bool) {
+    fn sample(&mut self, now: Instant, app: &str, reactive: bool, spectrum: bool) {
         unsafe {
             if self.refresh.is_none_or(|t| now >= t) {
                 let device = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
                     .ok();
                 self.volume = device.as_ref().and_then(|d| d.Activate(CLSCTX_ALL, None).ok());
-                self.meter = device.as_ref().filter(|_| reactive).and_then(|d| app_meter(d, app));
+                let session = device.as_ref().filter(|_| reactive).and_then(|d| app_meter(d, app));
+                let pid = session.as_ref().filter(|s| spectrum && s.0 != 0).map(|s| s.0);
+                if self.spectrum.as_ref().map(|s| s.pid) != pid {
+                    self.spectrum = pid.map(spectrum::Spectrum::start);
+                }
+                self.meter = session.map(|s| s.1);
                 if reactive && std::env::var_os("DN_DEBUG").is_some() && self.refresh.is_none() {
                     crate::log!("media: app peak meter available={}", self.meter.is_some());
                 }
@@ -155,6 +173,7 @@ impl Sound {
                     self.peak = level.clamp(0., 1.).sqrt().max(self.peak * 0.78);
                 } else {
                     self.meter = None;
+                    self.spectrum = None;
                 }
             }
         }
@@ -194,7 +213,7 @@ impl Sound {
     }
 }
 
-fn timeline(ui: &mut Ui, bar: Rect, fraction: f32, accent: Color, amplitude: f32, phase: f32, hover: bool) {
+fn timeline(ui: &mut Ui, bar: Rect, fraction: f32, accent: Color, amplitudes: [f32; 3], phase: f32, hover: bool) {
     let end = bar.x + bar.w * fraction.clamp(0., 1.);
     let y = bar.cy();
     if end < bar.right() {
@@ -208,6 +227,9 @@ fn timeline(ui: &mut Ui, bar: Rect, fraction: f32, accent: Color, amplitude: f32
                 let x = bar.x + (end - bar.x) * i as f32 / n as f32;
                 let d = x - bar.x;
                 let taper = ((end - x).min(d) / 7.).clamp(0., 1.);
+                let mix = (2. * i as f32 / n as f32).clamp(0., 2.);
+                let k = usize::from(mix >= 1.);
+                let amplitude = amplitudes[k] + (amplitudes[k + 1] - amplitudes[k]) * (mix - k as f32);
                 let h = amplitude * (0.79 + 0.21 * (d * 0.043 - phase * 0.33).sin());
                 b.line_to(x, y + taper * h * (d * 0.304 - phase).sin());
             }
@@ -217,6 +239,18 @@ fn timeline(ui: &mut Ui, bar: Rect, fraction: f32, accent: Color, amplitude: f32
         }
     }
     ui.p.fill_circle(end, y, if hover { 5.6 } else { 3.6 }, accent);
+}
+
+fn artwork_swipe(art: Rect, down: (f32, f32), up: (f32, f32), snap: &Snapshot) -> Option<Cmd> {
+    let (dx, dy) = (up.0 - down.0, up.1 - down.1);
+    if !art.contains(down.0, down.1) || dx.abs() < 32. || dx.abs() < 1.5 * dy.abs() {
+        return None;
+    }
+    match dx < 0. {
+        true if snap.can_next => Some(Cmd::Next),
+        false if snap.can_prev => Some(Cmd::Prev),
+        _ => None,
+    }
 }
 
 impl Media {
@@ -252,6 +286,28 @@ impl Media {
         };
         let cy = r.y + if small { 31. } else { 44. };
         let art = Rect::centered(r.x + art_size * 0.5, cy, art_size, art_size);
+        if ui.interactive {
+            if let Some((down, up)) = ui.input.click {
+                if let Some(cmd) = artwork_swipe(art, down, up, &self.snap) {
+                    self.send(cmd);
+                }
+            }
+        }
+        let drag = &mut self.motion.drag[slot];
+        let dx = ui
+            .input
+            .down
+            .zip(ui.input.mouse)
+            .filter(|((x, y), _)| ui.interactive && motion && art.contains(*x, *y))
+            .map_or(0., |((x, _), (end, _))| end - x);
+        let enabled = if dx < 0. { self.snap.can_next } else { self.snap.can_prev };
+        drag.set_target(if enabled { (dx * 0.18).clamp(-7., 7.) } else { 0. });
+        if !motion {
+            drag.snap(0.);
+        } else if drag.step(dt) {
+            ui.animate();
+        }
+        let art = art.translate(drag.value, 0.);
         let spring = if motion {
             let a = skin.blend;
             (1. - a) * ((a * 6.5).cos()) * 0.092
@@ -312,6 +368,8 @@ impl Media {
         {
             let hit = Rect::centered(cx, cy, size, size);
             let hover = ui.hovered(hit) && enabled;
+            let painted = if enabled { ui.magnetic(hit) } else { hit };
+            let (cx, cy) = (painted.cx(), painted.cy());
             let spring = &mut self.motion.hover[slot][i];
             spring.set_target(if ui.pressed(hit) {
                 -0.85
@@ -352,8 +410,8 @@ impl Media {
             }
         }
         let dur = self.snap.duration;
-        let reactive = playing && motion && !self.low;
-        self.sound.sample(ui.now, &self.snap.app, reactive);
+        let reactive = playing && self.snap.playing && motion && !self.low && self.live_player();
+        self.sound.sample(ui.now, &self.snap.app, reactive, ui.cfg.media.spectrum);
         let line = Rect::new(r.x + 3., r.y + if small { 69. } else { 99. }, r.w - 6., 22.);
         let can_seek = dur > 0. && self.snap.can_seek;
         if can_seek && ui.interactive {
@@ -375,7 +433,25 @@ impl Media {
         let frac = self.scrub_frac.unwrap_or_else(|| if dur > 0. { (pos / dur) as f32 } else { 0. }).clamp(0., 1.);
         let amplitude = if reactive && self.sound.meter.is_some() { 1.2 + 6. * self.sound.peak } else { 4.4 };
         let phase = if reactive { (pos * 5.4 % std::f64::consts::TAU) as f32 } else { 0. };
-        timeline(ui, line, frac, accent, amplitude, phase, can_seek && ui.hovered(line));
+        let levels = self.sound.spectrum.as_ref().and_then(|s| s.levels()).filter(|_| reactive);
+        let amplitudes = levels.map_or([amplitude; 3], |v| v.map(|level| 1.2 + 6. * level));
+        timeline(ui, line, frac, accent, amplitudes, phase, can_seek && ui.hovered(line));
+        if ui.cfg.media.spectrum {
+            let status = if !reactive {
+                "Static"
+            } else if levels.is_some() {
+                "Spectrum"
+            } else if self.sound.meter.is_some() {
+                "Peak"
+            } else {
+                "Timeline"
+            };
+            ui.p.text(
+                status,
+                Rect::centered(r.cx(), line.bottom() + 9., 96., 17.),
+                &TextStyle::new(11., palette::TEXT_DIM).center(),
+            );
+        }
         let ts = TextStyle::new(11.5, Color::white(0.72)).medium();
         let label = if dur > 0. { format_duration(frac as f64 * dur) } else { "LIVE".into() };
         ui.p.text(&label, Rect::new(r.x, line.bottom() + 1., 70., 17.), &ts);
@@ -393,7 +469,7 @@ impl Media {
             Some(Icon::Mic),
             ButtonStyle::filled(Color::white(0.095)).fg(palette::TEXT),
         ) {
-            self.lyrics = Some(lyrics::Lyrics::load(self.snap.title.clone(), ui.bus.clone()));
+            self.lyrics = Some(lyrics::Lyrics::load(&self.snap, ui.bus.clone()));
             self.history = false;
             self.tools = false;
             if small {
@@ -402,7 +478,11 @@ impl Media {
             }
             ui.fx.redraw = true;
         }
-        let mut start = r.x + 85.;
+        let mut start = r.x + 81.;
+        if !self.snap.title.trim().is_empty() {
+            self.library.current(ui, Rect::centered(start + 15., y, 30., 30.), accent);
+            start += 34.;
+        }
         if !small {
             for (i, (glyph, on, enabled)) in [
                 ('\u{E8B1}', self.snap.shuffle, self.snap.can_shuffle),
@@ -448,11 +528,15 @@ impl Media {
             }
             if ui.clicked(more) {
                 self.tools = true;
+                self.wave_options = false;
             }
         }
     }
     fn seek(&mut self, f: f32, dur: f64) {
-        self.snap.position = dur * f as f64;
+        self.seek_to(dur * f as f64);
+    }
+    pub(super) fn seek_to(&mut self, position: f64) {
+        self.snap.position = position.clamp(0., self.snap.duration);
         self.stamp = Instant::now();
         self.send(Cmd::Seek(self.snap.position));
     }
@@ -461,6 +545,29 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectrum_rejects_ambiguous_friendly_names() {
+        assert!(spectrum_match("Spotify", "Spotify.exe"));
+        assert!(spectrum_match("Microsoft Edge", "msedge.exe"));
+        assert!(!spectrum_match("Spotify", "Spotify_helper.exe"));
+        assert!(!spectrum_match("Chrome", "Unknown.Chrome.exe"));
+        assert!(!spectrum_match("", ""));
+    }
+
+    #[test]
+    fn swipes_require_a_horizontal_gesture_from_the_cover_and_available_controls() {
+        let mut snap = Snapshot { can_next: true, ..Default::default() };
+        let rect = Rect::new(50., 50., 70., 70.);
+        let gesture = |a, b, s: &Snapshot| artwork_swipe(rect, a, b, s);
+        assert!(matches!(gesture((100., 80.), (60., 85.), &snap), Some(Cmd::Next)));
+        assert!(gesture((60., 80.), (140., 80.), &snap).is_none());
+        snap.can_prev = true;
+        assert!(matches!(gesture((60., 80.), (140., 80.), &snap), Some(Cmd::Prev)));
+        assert!(gesture((60., 80.), (70., 80.), &snap).is_none());
+        assert!(gesture((60., 80.), (110., 130.), &snap).is_none());
+        assert!(gesture((10., 80.), (110., 80.), &snap).is_none());
+    }
 
     #[test]
     fn color_change_resumes_at_current_mix_and_respects_reduced_motion() {
